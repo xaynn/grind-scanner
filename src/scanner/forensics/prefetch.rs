@@ -1,12 +1,57 @@
 use crate::report::{FindingCategory, ScanFinding, ScanReport, VerdictLevel};
+use std::ffi::c_void;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
 };
 
+const COMPRESSION_FORMAT_XPRESS_HUFF: u16 = 0x0004;
+
+type RtlGetCompressionWorkSpaceSizeFn = unsafe extern "system" fn(
+    compression_format_and_engine: u16,
+    compress_buffer_work_space_size: *mut u32,
+    compress_fragment_work_space_size: *mut u32,
+) -> i32;
+
+type RtlDecompressBufferExFn = unsafe extern "system" fn(
+    compression_format: u16,
+    uncompressed_buffer: *mut u8,
+    uncompressed_buffer_size: u32,
+    compressed_buffer: *const u8,
+    compressed_buffer_size: u32,
+    final_uncompressed_size: *mut u32,
+    work_space: *mut c_void,
+) -> i32;
+
+struct NtDecompressApi {
+    get_workspace_size: RtlGetCompressionWorkSpaceSizeFn,
+    decompress_ex: RtlDecompressBufferExFn,
+}
+
+static NT_DECOMPRESS_API: OnceLock<Option<NtDecompressApi>> = OnceLock::new();
+
+fn get_nt_decompress_api() -> Option<&'static NtDecompressApi> {
+    NT_DECOMPRESS_API
+        .get_or_init(|| unsafe {
+            let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+            if ntdll.is_null() {
+                return None;
+            }
+            let p_ws = GetProcAddress(ntdll, b"RtlGetCompressionWorkSpaceSize\0".as_ptr())?;
+            let p_decomp = GetProcAddress(ntdll, b"RtlDecompressBufferEx\0".as_ptr())?;
+            Some(NtDecompressApi {
+                get_workspace_size: std::mem::transmute(p_ws),
+                decompress_ex: std::mem::transmute(p_decomp),
+            })
+        })
+        .as_ref()
+}
+
 pub fn scan_prefetch(report: &mut ScanReport) {
-    let prefetch_dir = Path::new("C:\\Windows\\Prefetch");
+    let prefetch_dir = PathBuf::from(super::system_root()).join("Prefetch");
 
     // 1. Check whether Prefetch directory exists
     if !prefetch_dir.exists() {
@@ -15,7 +60,7 @@ pub fn scan_prefetch(report: &mut ScanReport) {
                 "Missing Windows Prefetch Directory",
                 FindingCategory::TamperingAndAntiForensics,
                 VerdictLevel::Detection,
-                "C:\\Windows\\Prefetch folder does not exist. Prefetch has been deleted or purged.",
+                format!("{} folder does not exist. Prefetch has been deleted or purged.", prefetch_dir.display()),
             ),
         );
         return;
@@ -25,7 +70,7 @@ pub fn scan_prefetch(report: &mut ScanReport) {
     check_prefetch_registry(report);
 
     // 3. Read Prefetch files
-    let entries = match fs::read_dir(prefetch_dir) {
+    let entries = match fs::read_dir(&prefetch_dir) {
         Ok(e) => e,
         Err(err) => {
             report.add(
@@ -33,7 +78,7 @@ pub fn scan_prefetch(report: &mut ScanReport) {
                     "Prefetch Read Access Denied",
                     FindingCategory::WindowsForensics,
                     VerdictLevel::Information,
-                    format!("Access to C:\\Windows\\Prefetch was denied ({}) - run as Admin.", err),
+                    format!("Access to {} was denied ({}) - run as Admin.", prefetch_dir.display(), err),
                 ),
             );
             return;
@@ -57,12 +102,16 @@ pub fn scan_prefetch(report: &mut ScanReport) {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("pf") {
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pf"))
+        {
             pf_count += 1;
             if let Some(file_name) = path.file_name().and_then(|s| s.to_str()) {
                 let lower = file_name.to_lowercase();
 
-            // Detect usage of TASKKILL tool in current session (used by Clear Explorer to kill processes)
+                // Detect usage of TASKKILL tool in current session (informational/warning — commonly used by installers & scripts)
                 if lower.starts_with("taskkill.exe-") {
                     if let Ok(metadata) = entry.metadata() {
                         if let Ok(mtime) = metadata.modified() {
@@ -70,11 +119,11 @@ pub fn scan_prefetch(report: &mut ScanReport) {
                                 let modified = super::format_system_time(mtime);
                                 report.add(
                                     ScanFinding::new(
-                                        "Taskkill Executed in Current Session (Clear Explorer / Kill Process Trace)",
+                                        "Taskkill Executed in Current Session (Process Termination Trace)",
                                         FindingCategory::TamperingAndAntiForensics,
-                                        VerdictLevel::Detection,
+                                        VerdictLevel::Warning,
                                         format!(
-                                            "W pamięci Windows Prefetch odnotowano wykonanie narzędzia taskkill.exe w bieżącej sesji systemu ({}). W połączeniu z restartem powłoki stanowi to dowód na procedurę 'Clear explorer' lub ubijanie procesów loadera.",
+                                            "W pamięci Windows Prefetch odnotowano wykonanie narzędzia taskkill.exe w bieżącej sesji systemu ({}). Może wskazywać na procedurę 'Clear explorer' lub ubijanie procesów (występuje też w instalatorach).",
                                             modified
                                         ),
                                     )
@@ -87,12 +136,8 @@ pub fn scan_prefetch(report: &mut ScanReport) {
                     }
                 }
 
-            // Detect Winsock network library injection into cmd.exe / notepad.exe / calc.exe in Prefetch history (ONLY in current session)
-                let is_injected_host_candidate = lower.starts_with("cmd.exe-")
-                    || lower.starts_with("notepad.exe-")
-                    || lower.starts_with("calc.exe-");
-
-                if is_injected_host_candidate {
+                // Check cmd.exe loading WS2_32.DLL as Informational only (Win11 UWP Notepad & Calc legitimately load WS2_32.DLL)
+                if lower.starts_with("cmd.exe-") {
                     let (modified, in_current_session) = if let Ok(metadata) = entry.metadata() {
                         if let Ok(mtime) = metadata.modified() {
                             (super::format_system_time(mtime), super::is_system_time_in_current_session(mtime))
@@ -104,88 +149,71 @@ pub fn scan_prefetch(report: &mut ScanReport) {
                     };
 
                     if in_current_session && check_prefetch_for_winsock(&path) {
-                        let proc_name = if lower.starts_with("cmd.exe-") {
-                            "cmd.exe"
-                        } else if lower.starts_with("notepad.exe-") {
-                            "notepad.exe"
-                        } else {
-                            "calc.exe"
-                        };
                         report.add(
                             ScanFinding::new(
-                                format!("App Has Suspicious Data Usage (Possible PE Injection/Bypass Related): {}", proc_name),
+                                "Command Prompt Loaded Winsock (WS2_32.DLL) in Current Session",
                                 FindingCategory::WindowsForensics,
-                                VerdictLevel::Detection,
+                                VerdictLevel::Information,
                                 format!(
-                                    "W pamięci podręcznej Windows Prefetch dla pliku {} w bieżącej sesji odnotowano załadowanie biblioteki sieciowej WS2_32.DLL. Czysty proces {} nie korzysta z sieci – stanowi to dowód na PE Injection / Process Hollowing.",
-                                    file_name, proc_name
+                                    "W pamięci podręcznej Windows Prefetch dla {} odnotowano moduł sieciowy WS2_32.DLL. Może wynikać ze skryptów sieciowych lub iniekcji PE.",
+                                    file_name
                                 ),
                             )
                             .with_evidence("Prefetch File", file_name.to_string())
-                            .with_evidence("Wskaźnik PE Injection", format!("Załadowany moduł sieciowy WS2_32.DLL w procesie {}", proc_name))
-                            .with_evidence("Data wykonania w bieżącej sesji", modified),
+                            .with_evidence("Loaded Module", "WS2_32.DLL".to_string())
+                            .with_evidence("Execution Timestamp", modified),
                         );
                     }
                 }
 
-            // Detect unknown/renamed executables in current session that touched Minecraft internals (.minecraft / jvm.dll / lwjgl)
-            let is_known_mc_or_system = lower.starts_with("javaw.exe-")
-                || lower.starts_with("java.exe-")
-                || lower.starts_with("minecraft.exe-")
-                || lower.starts_with("minecraftlauncher.exe-")
-                || lower.starts_with("prismlauncher.exe-")
-                || lower.starts_with("lunar client.exe-")
-                || lower.starts_with("badlion client.exe-")
-                || lower.starts_with("feather client.exe-")
-                || lower.starts_with("modrinth app.exe-")
-                || lower.starts_with("curseforge.exe-")
-                || lower.starts_with("overwolf.exe-")
-                || lower.starts_with("grind_scanner.exe-")
-                || lower.starts_with("explorer.exe-")
-                || lower.starts_with("searchhost.exe-")
-                || lower.starts_with("searchapp.exe-")
-                || lower.starts_with("msmpeng.exe-")
-                || lower.starts_with("svchost.exe-")
-                || lower.starts_with("runtimebroker.exe-")
-                || lower.starts_with("smartscreen.exe-")
-                || lower.starts_with("shellexperiencehost.exe-");
-
-            if !is_known_mc_or_system {
-                let (modified, in_current_session) = if let Ok(metadata) = entry.metadata() {
-                    if let Ok(mtime) = metadata.modified() {
-                        (super::format_system_time(mtime), super::is_system_time_in_current_session(mtime))
+                // Detect unknown/renamed non-Java executables in current session that loaded jvm.dll / lwjgl
+                if !is_known_mc_browser_or_system_prefetch(&lower) {
+                    let (modified, in_current_session) = if let Ok(metadata) = entry.metadata() {
+                        if let Ok(mtime) = metadata.modified() {
+                            (super::format_system_time(mtime), super::is_system_time_in_current_session(mtime))
+                        } else {
+                            ("Unknown".to_string(), false)
+                        }
                     } else {
                         ("Unknown".to_string(), false)
+                    };
+
+                    if in_current_session {
+                        if let Some(pf_data) = read_prefetch_payload(&path) {
+                            // Never unconditionally exempt grind_scanner.exe- — verify it references our exact running binary path
+                            if is_authentic_scanner_prefetch(&lower, &pf_data) {
+                                continue;
+                            }
+                            if contains_minecraft_internals_needle(&pf_data) {
+                                report.add(
+                                    ScanFinding::new(
+                                        format!("Renamed Cheat / Injector Loading JVM/LWJGL Runtime: {}", file_name),
+                                        FindingCategory::WindowsForensics,
+                                        VerdictLevel::Detection,
+                                        format!(
+                                            "Windows Prefetch forensics reveals that non-Java executable '{}' (executed in current session) loaded JVM/LWJGL runtime libraries (jvm.dll / lwjgl). This is a strong indicator of a renamed cheat loader or injector.",
+                                            file_name
+                                        ),
+                                    )
+                                    .with_evidence("Prefetch File", file_name.to_string())
+                                    .with_evidence("Session Scope", "Current Session (Executed after PC Boot)".to_string())
+                                    .with_evidence("Accessed Targets", "jvm.dll / lwjgl runtime libraries".to_string())
+                                    .with_evidence("Execution Timestamp", modified),
+                                );
+                            }
+                        }
                     }
-                } else {
-                    ("Unknown".to_string(), false)
-                };
-
-                if in_current_session && check_prefetch_for_minecraft_internals(&path) {
-                    report.add(
-                        ScanFinding::new(
-                            format!("Renamed Cheat / Injector Accessing Minecraft Internals: {}", file_name),
-                            FindingCategory::WindowsForensics,
-                            VerdictLevel::Detection,
-                            format!(
-                                "Windows Prefetch forensics reveals that non-game executable '{}' (executed in current session) accessed Minecraft core runtime files (.minecraft / jvm.dll / lwjgl). This is a direct indicator of a renamed cheat loader or injector masquerading as a harmless application.",
-                                file_name
-                            ),
-                        )
-                        .with_evidence("Prefetch File", file_name.to_string())
-                        .with_evidence("Session Scope", "Current Session (Executed after PC Boot)".to_string())
-                        .with_evidence("Accessed Targets", ".minecraft / jvm.dll / lwjgl runtime libraries".to_string())
-                        .with_evidence("Execution Timestamp", modified),
-                    );
                 }
-            }
 
-        // Skip trusted processes and anticheat installers (e.g. EasyAntiCheat, BattlEye)
+                // Skip trusted processes and anticheat installers (e.g. EasyAntiCheat, BattlEye)
                 if super::is_whitelisted_executable(&lower) {
                     continue;
                 }
 
                 for trigger in &suspicious_triggers {
+                    if *trigger == "cheat" && lower.contains("anti") {
+                        continue;
+                    }
                     if super::is_cheat_keyword_match(&lower, trigger) {
                         let (modified, in_current_session) = if let Ok(metadata) = entry.metadata() {
                             if let Ok(mtime) = metadata.modified() {
@@ -214,6 +242,7 @@ pub fn scan_prefetch(report: &mut ScanReport) {
                                 format!("Windows Prefetch recorded execution of: {}", file_name),
                             )
                             .with_evidence("Prefetch File", file_name.to_string())
+                            .with_evidence("Matched Keyword", trigger.to_string())
                             .with_evidence("Session Scope", scope_desc.to_string())
                             .with_evidence("Last Run / Modified", modified),
                         );
@@ -235,6 +264,88 @@ pub fn scan_prefetch(report: &mut ScanReport) {
             .with_evidence("Prefetch File Count", pf_count.to_string()),
         );
     }
+}
+
+fn is_known_mc_browser_or_system_prefetch(lower_pf_name: &str) -> bool {
+    let exe_part = lower_pf_name.rsplit_once('-').map_or(lower_pf_name, |(p, _)| p);
+    let stem = exe_part.strip_suffix(".exe").unwrap_or(exe_part);
+
+    const ALLOWED_EXACT_OR_PREFIX: &[&str] = &[
+        "javaw",
+        "java",
+        "minecraft",
+        "minecraftlauncher",
+        "prismlauncher",
+        "multimc",
+        "atlauncher",
+        "sklauncher",
+        "gdlauncher",
+        "modrinth",
+        "curseforge",
+        "tlauncher",
+        "feather",
+        "lunar",
+        "badlion",
+        "overwolf",
+        "chrome",
+        "firefox",
+        "msedge",
+        "brave",
+        "opera",
+        "discord",
+        "7zfm",
+        "7z",
+        "winrar",
+        "code",
+        "notepad++",
+        "explorer",
+        "searchhost",
+        "searchapp",
+        "msmpeng",
+        "svchost",
+        "runtimebroker",
+        "smartscreen",
+        "shellexperiencehost",
+    ];
+
+    ALLOWED_EXACT_OR_PREFIX.iter().any(|&allowed| {
+        stem == allowed
+            || stem.starts_with(&format!("{} ", allowed))
+            || stem.starts_with(&format!("{}-", allowed))
+            || stem.starts_with(&format!("{}_", allowed))
+    })
+}
+
+/// Verifies whether a Prefetch file genuinely belongs to the currently executing Grind Scanner binary
+/// by checking both the executable name prefix and the current binary's path inside the Prefetch payload.
+fn is_authentic_scanner_prefetch(lower_pf_name: &str, pf_payload: &[u8]) -> bool {
+    let Ok(curr_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(curr_fname) = curr_exe.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let expected_prefix: String = format!("{}-", curr_fname.to_lowercase().chars().take(29).collect::<String>());
+    if !lower_pf_name.starts_with(&expected_prefix) {
+        return false;
+    }
+
+    let curr_canon = curr_exe.canonicalize().unwrap_or(curr_exe);
+    let curr_str = curr_canon.to_string_lossy();
+    let stripped = curr_str.strip_prefix(r"\\?\").unwrap_or(&curr_str);
+    // Strip drive letter (e.g. "C:") to match Prefetch NT device path ("\VOLUME{...}\path\to\exe")
+    let rel_path = if stripped.len() >= 2 && stripped.as_bytes()[1] == b':' {
+        &stripped[2..]
+    } else {
+        stripped
+    };
+
+    if rel_path.is_empty() {
+        return false;
+    }
+
+    contains_utf16le_ascii_ci(pf_payload, rel_path.as_bytes())
+        || contains_ascii_ci(pf_payload, rel_path.as_bytes())
 }
 
 fn check_prefetch_registry(report: &mut ScanReport) {
@@ -283,38 +394,115 @@ fn check_prefetch_registry(report: &mut ScanReport) {
     }
 }
 
-fn check_prefetch_for_winsock(path: &Path) -> bool {
-    let data = match fs::read(path) {
-        Ok(d) => d,
-        Err(_) => return false,
-    };
-
+fn read_prefetch_payload(path: &Path) -> Option<Vec<u8>> {
+    let data = fs::read(path).ok()?;
     if data.starts_with(b"MAM\x04") {
         if let Some(decompressed) = decompress_mam_prefetch(&data) {
-            return contains_winsock_needle(&decompressed);
+            return Some(decompressed);
         }
     }
-    contains_winsock_needle(&data)
+    Some(data)
+}
+
+fn check_prefetch_for_winsock(path: &Path) -> bool {
+    let Some(payload) = read_prefetch_payload(path) else {
+        return false;
+    };
+    contains_winsock_needle(&payload)
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    if memchr::memmem::find(haystack, needle).is_some() {
+        return true;
+    }
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    let mut offset = 0;
+    while offset + needle.len() <= haystack.len() {
+        let found = if first_lo == first_hi {
+            memchr::memchr(first_lo, &haystack[offset..])
+        } else {
+            memchr::memchr2(first_lo, first_hi, &haystack[offset..])
+        };
+        match found {
+            Some(rel) => {
+                let pos = offset + rel;
+                if pos + needle.len() <= haystack.len()
+                    && haystack[pos..pos + needle.len()].eq_ignore_ascii_case(needle)
+                {
+                    return true;
+                }
+                offset = pos + 1;
+            }
+            None => return false,
+        }
+    }
+    false
+}
+
+fn contains_utf16le_ascii_ci(haystack: &[u8], ascii_needle: &[u8]) -> bool {
+    let byte_len = ascii_needle.len() * 2;
+    if ascii_needle.is_empty() || haystack.len() < byte_len {
+        return false;
+    }
+    // Use the first alphabetic character as anchor if possible (otherwise byte 0)
+    let anchor_idx = ascii_needle
+        .iter()
+        .position(|b| b.is_ascii_alphabetic())
+        .unwrap_or(0);
+    let anchor_lo = ascii_needle[anchor_idx].to_ascii_lowercase();
+    let anchor_hi = ascii_needle[anchor_idx].to_ascii_uppercase();
+    let anchor_byte_off = anchor_idx * 2;
+
+    let mut search_from = anchor_byte_off;
+    while search_from + 1 < haystack.len() {
+        let found = if anchor_lo == anchor_hi {
+            memchr::memchr(anchor_lo, &haystack[search_from..])
+        } else {
+            memchr::memchr2(anchor_lo, anchor_hi, &haystack[search_from..])
+        };
+        let Some(rel) = found else {
+            return false;
+        };
+        let anchor_pos = search_from + rel;
+        let start = anchor_pos - anchor_byte_off;
+        if start + byte_len <= haystack.len() && haystack[anchor_pos + 1] == 0 {
+            let mut all_match = true;
+            for (i, &nb) in ascii_needle.iter().enumerate() {
+                let hb_lo = haystack[start + i * 2];
+                let hb_hi = haystack[start + i * 2 + 1];
+                if hb_hi != 0 || !hb_lo.eq_ignore_ascii_case(&nb) {
+                    all_match = false;
+                    break;
+                }
+            }
+            if all_match {
+                return true;
+            }
+        }
+        search_from = anchor_pos + 1;
+    }
+    false
 }
 
 fn contains_winsock_needle(data: &[u8]) -> bool {
-    let needle_ascii = b"ws2_32.dll";
-    let needle_utf16: [u8; 20] = [
+    const UTF16_UPPER: [u8; 20] = [
+        b'W', 0, b'S', 0, b'2', 0, b'_', 0, b'3', 0, b'2', 0, b'.', 0, b'D', 0, b'L', 0, b'L', 0,
+    ];
+    const UTF16_LOWER: [u8; 20] = [
         b'w', 0, b's', 0, b'2', 0, b'_', 0, b'3', 0, b'2', 0, b'.', 0, b'd', 0, b'l', 0, b'l', 0,
     ];
-    let lower_data: Vec<u8> = data.iter().map(|b| b.to_ascii_lowercase()).collect();
-    lower_data.windows(needle_ascii.len()).any(|w| w == needle_ascii)
-        || lower_data.windows(needle_utf16.len()).any(|w| w == needle_utf16)
-}
 
-type RtlDecompressBufferFn = unsafe extern "system" fn(
-    compression_format: u16,
-    uncompressed_buffer: *mut u8,
-    uncompressed_buffer_size: u32,
-    compressed_buffer: *const u8,
-    compressed_buffer_size: u32,
-    final_uncompressed_size: *mut u32,
-) -> i32;
+    memchr::memmem::find(data, &UTF16_UPPER).is_some()
+        || memchr::memmem::find(data, &UTF16_LOWER).is_some()
+        || memchr::memmem::find(data, b"WS2_32.DLL").is_some()
+        || memchr::memmem::find(data, b"ws2_32.dll").is_some()
+        || contains_utf16le_ascii_ci(data, b"ws2_32.dll")
+        || contains_ascii_ci(data, b"ws2_32.dll")
+}
 
 fn decompress_mam_prefetch(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 8 || &data[..4] != b"MAM\x04" {
@@ -325,51 +513,41 @@ fn decompress_mam_prefetch(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
+    let api = get_nt_decompress_api()?;
+
     unsafe {
-        let ntdll = windows_sys::Win32::System::LibraryLoader::LoadLibraryA(b"ntdll.dll\0".as_ptr());
-        if ntdll.is_null() {
+        let mut compress_ws_size = 0u32;
+        let mut fragment_ws_size = 0u32;
+        let ws_status = (api.get_workspace_size)(
+            COMPRESSION_FORMAT_XPRESS_HUFF,
+            &mut compress_ws_size,
+            &mut fragment_ws_size,
+        );
+        if ws_status != 0 {
             return None;
         }
 
-        let p_decomp = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            ntdll,
-            b"RtlDecompressBuffer\0".as_ptr(),
-        );
-
-        let mut output = vec![0u8; uncompressed_size as usize];
-        let mut final_size = 0u32;
-        let mut success = false;
-
-        if let Some(func) = p_decomp {
-            let rtl_decompress: RtlDecompressBufferFn = std::mem::transmute(func);
-            let res = rtl_decompress(
-                0x0104, // COMPRESSION_FORMAT_XPRESS_HUFF | COMPRESSION_ENGINE_STANDARD
-                output.as_mut_ptr(),
-                uncompressed_size,
-                data[8..].as_ptr(),
-                (data.len() - 8) as u32,
-                &mut final_size,
-            );
-            if res == 0 {
-                success = true;
-            } else {
-                let res2 = rtl_decompress(
-                    4, // COMPRESSION_FORMAT_XPRESS_HUFF
-                    output.as_mut_ptr(),
-                    uncompressed_size,
-                    data[8..].as_ptr(),
-                    (data.len() - 8) as u32,
-                    &mut final_size,
-                );
-                if res2 == 0 {
-                    success = true;
-                }
-            }
+        let ws_len = (compress_ws_size.max(fragment_ws_size).max(1)) as usize;
+        if ws_len > 16 * 1024 * 1024 {
+            return None;
         }
 
-        windows_sys::Win32::Foundation::FreeLibrary(ntdll);
+        let mut workspace = vec![0u8; ws_len];
+        let mut output = vec![0u8; uncompressed_size as usize];
+        let mut final_size = 0u32;
 
-        if success {
+        let res = (api.decompress_ex)(
+            COMPRESSION_FORMAT_XPRESS_HUFF,
+            output.as_mut_ptr(),
+            uncompressed_size,
+            data[8..].as_ptr(),
+            (data.len() - 8) as u32,
+            &mut final_size,
+            workspace.as_mut_ptr() as *mut c_void,
+        );
+
+        if res == 0 {
+            output.truncate((final_size as usize).min(output.len()));
             Some(output)
         } else {
             None
@@ -377,50 +555,33 @@ fn decompress_mam_prefetch(data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-
-fn check_prefetch_for_minecraft_internals(path: &Path) -> bool {
-    let data = match fs::read(path) {
-        Ok(d) => d,
-        Err(_) => return false,
-    };
-
-    if data.starts_with(b"MAM\x04") {
-        if let Some(decompressed) = decompress_mam_prefetch(&data) {
-            return contains_minecraft_internals_needle(&decompressed);
-        }
-    }
-    contains_minecraft_internals_needle(&data)
-}
-
+/// Checks whether a Prefetch payload references JVM / LWJGL runtime DLLs loaded by a non-Java binary.
 fn contains_minecraft_internals_needle(data: &[u8]) -> bool {
-    let lower_data: Vec<u8> = data.iter().map(|b| b.to_ascii_lowercase()).collect();
-
-    let ascii_mc = br"\.minecraft\";
-    let ascii_jvm = br"\jvm.dll";
-    let ascii_lwjgl = br"\lwjgl";
-
-    // ASCII needles
-    if lower_data.windows(ascii_mc.len()).any(|w| w == ascii_mc)
-        || lower_data.windows(ascii_jvm.len()).any(|w| w == ascii_jvm)
-        || lower_data.windows(ascii_lwjgl.len()).any(|w| w == ascii_lwjgl)
-    {
-        return true;
-    }
-
-    // UTF-16 needles
-    let dot_mc_utf16: [u8; 24] = [
-        b'\\', 0, b'.', 0, b'm', 0, b'i', 0, b'n', 0, b'e', 0, b'c', 0, b'r', 0, b'a', 0, b'f', 0, b't', 0, b'\\', 0,
+    const JVM_UTF16_UPPER: [u8; 16] = [
+        b'\\', 0, b'J', 0, b'V', 0, b'M', 0, b'.', 0, b'D', 0, b'L', 0, b'L', 0,
     ];
-    let jvm_utf16: [u8; 16] = [
+    const JVM_UTF16_LOWER: [u8; 16] = [
         b'\\', 0, b'j', 0, b'v', 0, b'm', 0, b'.', 0, b'd', 0, b'l', 0, b'l', 0,
     ];
-    let lwjgl_utf16: [u8; 12] = [
+    const LWJGL_UTF16_UPPER: [u8; 12] = [
+        b'\\', 0, b'L', 0, b'W', 0, b'J', 0, b'G', 0, b'L', 0,
+    ];
+    const LWJGL_UTF16_LOWER: [u8; 12] = [
         b'\\', 0, b'l', 0, b'w', 0, b'j', 0, b'g', 0, b'l', 0,
     ];
 
-    lower_data.windows(dot_mc_utf16.len()).any(|w| w == dot_mc_utf16)
-        || lower_data.windows(jvm_utf16.len()).any(|w| w == jvm_utf16)
-        || lower_data.windows(lwjgl_utf16.len()).any(|w| w == lwjgl_utf16)
+    memchr::memmem::find(data, &JVM_UTF16_UPPER).is_some()
+        || memchr::memmem::find(data, &JVM_UTF16_LOWER).is_some()
+        || memchr::memmem::find(data, &LWJGL_UTF16_UPPER).is_some()
+        || memchr::memmem::find(data, &LWJGL_UTF16_LOWER).is_some()
+        || memchr::memmem::find(data, br"\JVM.DLL").is_some()
+        || memchr::memmem::find(data, br"\jvm.dll").is_some()
+        || memchr::memmem::find(data, br"\LWJGL").is_some()
+        || memchr::memmem::find(data, br"\lwjgl").is_some()
+        || contains_utf16le_ascii_ci(data, br"\jvm.dll")
+        || contains_utf16le_ascii_ci(data, br"\lwjgl")
+        || contains_ascii_ci(data, br"\jvm.dll")
+        || contains_ascii_ci(data, br"\lwjgl")
 }
 
 #[cfg(test)]
@@ -445,7 +606,7 @@ mod tests {
 
     #[test]
     fn test_contains_minecraft_internals_needle() {
-        let ascii_sample = b"Loaded files: C:\\Program Files\\SomeApp\\app.exe and C:\\Users\\User\\AppData\\Roaming\\.minecraft\\mods";
+        let ascii_sample = b"Loaded files: C:\\Program Files\\SomeApp\\app.exe and C:\\Users\\User\\AppData\\Local\\Temp\\lwjgl64.dll";
         assert!(contains_minecraft_internals_needle(ascii_sample));
 
         let mut utf16_sample = Vec::new();
@@ -459,4 +620,14 @@ mod tests {
         assert!(!contains_minecraft_internals_needle(clean_sample));
     }
 
+    #[test]
+    fn test_excluded_browsers_and_launchers() {
+        assert!(is_known_mc_browser_or_system_prefetch("chrome.exe-12345678.pf"));
+        assert!(is_known_mc_browser_or_system_prefetch("prismlauncher.exe-abcdef12.pf"));
+        assert!(is_known_mc_browser_or_system_prefetch("lunar client.exe-abcdef12.pf"));
+        assert!(is_known_mc_browser_or_system_prefetch("7zfm.exe-11111111.pf"));
+        assert!(is_known_mc_browser_or_system_prefetch("notepad++.exe-22222222.pf"));
+        assert!(!is_known_mc_browser_or_system_prefetch("grind_scanner.exe-33333333.pf"));
+        assert!(!is_known_mc_browser_or_system_prefetch("random_injector.exe-44444444.pf"));
+    }
 }

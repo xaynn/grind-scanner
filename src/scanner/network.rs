@@ -1,15 +1,32 @@
 use crate::report::{FindingCategory, ScanFinding, ScanReport, VerdictLevel};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[repr(C)]
 struct DnsCacheEntry {
     next: *mut DnsCacheEntry,
-    name: *const u16,
+    name: *mut u16,
     type_id: u16,
     data_length: u16,
     flags: u32,
 }
 
 type DnsGetCacheDataTableFn = unsafe extern "system" fn(entry: *mut *mut DnsCacheEntry) -> i32;
+type DnsFreeFn = unsafe extern "system" fn(p_data: *mut std::ffi::c_void, free_type: u32);
+
+const DNS_FREE_FLAT: u32 = 0;
+
+fn domain_matches_cheat_list(domain: &str, cheat_domain: &str) -> bool {
+    let trimmed = domain.trim_end_matches('.');
+    if cheat_domain.contains('.') {
+        trimmed == cheat_domain
+            || (trimmed.len() > cheat_domain.len()
+                && trimmed.ends_with(cheat_domain)
+                && trimmed.as_bytes()[trimmed.len() - cheat_domain.len() - 1] == b'.')
+    } else {
+        trimmed.split('.').any(|label| label == cheat_domain)
+    }
+}
 
 pub fn scan_dns_cache(report: &mut ScanReport) {
     let known_cheat_domains = [
@@ -40,47 +57,70 @@ pub fn scan_dns_cache(report: &mut ScanReport) {
             dnsapi,
             b"DnsGetCacheDataTable\0".as_ptr(),
         );
+        let free_ptr = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            dnsapi,
+            b"DnsFree\0".as_ptr(),
+        );
 
         if let Some(func) = func_ptr {
             let get_cache_data_table: DnsGetCacheDataTableFn = std::mem::transmute(func);
+            let dns_free: Option<DnsFreeFn> = free_ptr.map(|f| std::mem::transmute(f));
             let mut cache_entry: *mut DnsCacheEntry = std::ptr::null_mut();
 
             if get_cache_data_table(&mut cache_entry) != 0 && !cache_entry.is_null() {
                 let mut current = cache_entry;
-                let mut hits = 0;
+                let mut hits = 0usize;
+                let mut reported_domains: HashSet<String> = HashSet::new();
 
+                // Walk the ENTIRE linked list so every allocated node and name string is freed,
+                // even after the reporting cap is reached.
                 while !current.is_null() {
-                    let entry = &*current;
-                    if !entry.name.is_null() {
-                        let mut len = 0;
-                        while *entry.name.add(len) != 0 {
+                    let next = (*current).next;
+                    let name_ptr = (*current).name;
+
+                    if hits < 5 && !name_ptr.is_null() {
+                        let mut len = 0usize;
+                        while len < 256 && *name_ptr.add(len) != 0 {
                             len += 1;
                         }
 
-                        let slice = std::slice::from_raw_parts(entry.name, len);
-                        let domain = String::from_utf16_lossy(slice).to_lowercase();
+                        if len > 0 {
+                            let slice = std::slice::from_raw_parts(name_ptr, len);
+                            let domain = String::from_utf16_lossy(slice).trim().to_lowercase();
 
-                        for cheat_domain in &known_cheat_domains {
-                            if domain.contains(cheat_domain) {
-                                hits += 1;
-                                report.add(
-                                    ScanFinding::new(
-                                        "Cheat Domain Found In DNS Cache",
-                                        FindingCategory::NetworkAndDns,
-                                        VerdictLevel::Warning,
-                                        format!("DNS Client Cache maintains resolution trace for: {}", domain),
-                                    )
-                                    .with_evidence("Resolved Domain", domain.clone()),
-                                );
-                                break;
+                            if !domain.is_empty() {
+                                for cheat_domain in &known_cheat_domains {
+                                    if domain_matches_cheat_list(&domain, cheat_domain) {
+                                        if reported_domains.insert(domain.clone()) {
+                                            hits += 1;
+                                            report.add(
+                                                ScanFinding::new(
+                                                    "Cheat Domain Found In DNS Cache",
+                                                    FindingCategory::NetworkAndDns,
+                                                    VerdictLevel::Warning,
+                                                    format!(
+                                                        "DNS Client Cache maintains resolution trace for: {}",
+                                                        domain
+                                                    ),
+                                                )
+                                                .with_evidence("Resolved Domain", domain.clone()),
+                                            );
+                                        }
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
 
-                    if hits >= 5 {
-                        break;
+                    if let Some(free_fn) = dns_free {
+                        if !name_ptr.is_null() {
+                            free_fn(name_ptr as *mut std::ffi::c_void, DNS_FREE_FLAT);
+                        }
+                        free_fn(current as *mut std::ffi::c_void, DNS_FREE_FLAT);
                     }
-                    current = entry.next;
+
+                    current = next;
                 }
             }
         }
@@ -109,9 +149,149 @@ struct MibTcpRowOwnerPid {
     dw_owning_pid: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MibTcp6RowOwnerPid {
+    uc_local_addr: [u8; 16],
+    dw_local_scope_id: u32,
+    dw_local_port: u32,
+    uc_remote_addr: [u8; 16],
+    dw_remote_scope_id: u32,
+    dw_remote_port: u32,
+    dw_state: u32,
+    dw_owning_pid: u32,
+}
+
+struct TcpConnectionRow {
+    state: u32,
+    local_ip: IpAddr,
+    local_port: u16,
+    remote_ip: IpAddr,
+    remote_port: u16,
+    owning_pid: u32,
+}
+
+unsafe fn query_tcp_table_aligned(
+    get_extended_tcp_table: GetExtendedTcpTableFn,
+    af: u32,
+) -> Option<Vec<u32>> {
+    const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    let mut size = 0u32;
+    let init_res = unsafe {
+        get_extended_tcp_table(
+            std::ptr::null_mut(),
+            &mut size,
+            1,
+            af,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if init_res != ERROR_INSUFFICIENT_BUFFER && init_res != 0 {
+        return None;
+    }
+
+    let mut alloc_bytes = (size as usize).saturating_add(4096).max(4096);
+    let mut buf: Vec<u32> = vec![0u32; alloc_bytes.div_ceil(4)];
+
+    for _ in 0..3 {
+        let mut call_size = (buf.len() * std::mem::size_of::<u32>()) as u32;
+        let res = unsafe {
+            get_extended_tcp_table(
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                &mut call_size,
+                1,
+                af,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if res == 0 {
+            return Some(buf);
+        }
+        if res == ERROR_INSUFFICIENT_BUFFER {
+            alloc_bytes = (call_size as usize)
+                .max(buf.len() * std::mem::size_of::<u32>())
+                .saturating_add(4096);
+            buf.resize(alloc_bytes.div_ceil(4), 0u32);
+        } else {
+            return None;
+        }
+    }
+
+    None
+}
+
+unsafe fn collect_tcp_connections(get_extended_tcp_table: GetExtendedTcpTableFn) -> Vec<TcpConnectionRow> {
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+
+    let mut connections = Vec::new();
+
+    // 1. IPv4 TCP table
+    if let Some(buf) = unsafe { query_tcp_table_aligned(get_extended_tcp_table, AF_INET) } {
+        let buf_bytes = buf.len() * std::mem::size_of::<u32>();
+        if buf_bytes >= 4 {
+            let num_entries = buf[0] as usize;
+            let needed = num_entries
+                .checked_mul(std::mem::size_of::<MibTcpRowOwnerPid>())
+                .and_then(|n| 4usize.checked_add(n));
+            if let Some(total_bytes) = needed {
+                if total_bytes <= buf_bytes {
+                    let table_ptr =
+                        unsafe { (buf.as_ptr() as *const u8).add(4) as *const MibTcpRowOwnerPid };
+                    let rows = unsafe { std::slice::from_raw_parts(table_ptr, num_entries) };
+                    for row in rows {
+                        connections.push(TcpConnectionRow {
+                            state: row.dw_state,
+                            local_ip: IpAddr::V4(Ipv4Addr::from(row.dw_local_addr.to_ne_bytes())),
+                            local_port: u16::from_be((row.dw_local_port & 0xFFFF) as u16),
+                            remote_ip: IpAddr::V4(Ipv4Addr::from(row.dw_remote_addr.to_ne_bytes())),
+                            remote_port: u16::from_be((row.dw_remote_port & 0xFFFF) as u16),
+                            owning_pid: row.dw_owning_pid,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. IPv6 TCP table
+    if let Some(buf) = unsafe { query_tcp_table_aligned(get_extended_tcp_table, AF_INET6) } {
+        let buf_bytes = buf.len() * std::mem::size_of::<u32>();
+        if buf_bytes >= 4 {
+            let num_entries = buf[0] as usize;
+            let needed = num_entries
+                .checked_mul(std::mem::size_of::<MibTcp6RowOwnerPid>())
+                .and_then(|n| 4usize.checked_add(n));
+            if let Some(total_bytes) = needed {
+                if total_bytes <= buf_bytes {
+                    let table_ptr =
+                        unsafe { (buf.as_ptr() as *const u8).add(4) as *const MibTcp6RowOwnerPid };
+                    let rows = unsafe { std::slice::from_raw_parts(table_ptr, num_entries) };
+                    for row in rows {
+                        connections.push(TcpConnectionRow {
+                            state: row.dw_state,
+                            local_ip: IpAddr::V6(Ipv6Addr::from(row.uc_local_addr)),
+                            local_port: u16::from_be((row.dw_local_port & 0xFFFF) as u16),
+                            remote_ip: IpAddr::V6(Ipv6Addr::from(row.uc_remote_addr)),
+                            remote_port: u16::from_be((row.dw_remote_port & 0xFFFF) as u16),
+                            owning_pid: row.dw_owning_pid,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    connections
+}
+
 pub fn scan_active_connections(report: &mut ScanReport) {
     let mc_procs = crate::scanner::jvm::find_minecraft_processes();
-    let mc_proc_map: std::collections::HashMap<u32, String> = mc_procs
+    let mc_proc_map: HashMap<u32, String> = mc_procs
         .into_iter()
         .map(|p| (p.pid, p.client_brand))
         .collect();
@@ -133,166 +313,158 @@ pub fn scan_active_connections(report: &mut ScanReport) {
 
         if let Some(func) = p_get_table {
             let get_extended_tcp_table: GetExtendedTcpTableFn = std::mem::transmute(func);
+            let rows = collect_tcp_connections(get_extended_tcp_table);
 
-            const AF_INET: u32 = 2;
-            const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
+            const MIB_TCP_STATE_CLOSED: u32 = 1;
+            const MIB_TCP_STATE_LISTEN: u32 = 2;
+            const MIB_TCP_STATE_TIME_WAIT: u32 = 11;
 
-            let mut size = 0u32;
-            let _ = get_extended_tcp_table(
-                std::ptr::null_mut(),
-                &mut size,
-                1,
-                AF_INET,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            );
+            for row in rows {
+                if row.state == MIB_TCP_STATE_CLOSED || row.state == MIB_TCP_STATE_TIME_WAIT {
+                    continue;
+                }
 
-            if size > 0 {
-                let mut buf = vec![0u8; size as usize];
-                if get_extended_tcp_table(
-                    buf.as_mut_ptr() as *mut std::ffi::c_void,
-                    &mut size,
-                    1,
-                    AF_INET,
-                    TCP_TABLE_OWNER_PID_ALL,
-                    0,
-                ) == 0
-                {
-                    let num_entries = *(buf.as_ptr() as *const u32);
-                    let table_ptr = buf.as_ptr().add(4) as *const MibTcpRowOwnerPid;
-                    let rows = std::slice::from_raw_parts(table_ptr, num_entries as usize);
+                let local_port = row.local_port;
+                let remote_port = row.remote_port;
+                let local_ip = row.local_ip;
+                let remote_ip = row.remote_ip;
+                let proc_name = proc_map
+                    .get(&row.owning_pid)
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
 
-                    for row in rows {
-                        let local_port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
-                        let remote_port = u16::from_be((row.dw_remote_port & 0xFFFF) as u16);
-                        let local_ip = std::net::Ipv4Addr::from(row.dw_local_addr.to_ne_bytes());
-                        let remote_ip = std::net::Ipv4Addr::from(row.dw_remote_addr.to_ne_bytes());
-                        let proc_name = proc_map.get(&row.dw_owning_pid).map(|s| s.to_lowercase()).unwrap_or_default();
+                // 1. Audit Minecraft process for connections to Discord RPC or local cheat daemon
+                if let Some(brand) = mc_proc_map.get(&row.owning_pid) {
+                    if remote_ip.is_loopback() && (6463..=6472).contains(&remote_port) {
+                        report.add(
+                            ScanFinding::new(
+                                "Minecraft Process Connected to Discord RPC",
+                                FindingCategory::NetworkAndDns,
+                                VerdictLevel::Information,
+                                format!(
+                                    "Proces Minecrafta (PID: {}) utrzymuje aktywne połączenie IPC z Discord RPC (port: {}).",
+                                    row.owning_pid, remote_port
+                                ),
+                            )
+                            .with_evidence("PID procesu", row.owning_pid.to_string())
+                            .with_evidence("Lokalny port", local_port.to_string())
+                            .with_evidence("Zdalny port RPC", remote_port.to_string()),
+                        );
+                    } else if remote_ip.is_loopback() && remote_port != 25565 && remote_port != 0 {
+                        let is_launcher_ipc = brand.contains("Feather")
+                            || brand.contains("Dawn")
+                            || brand.contains("Lunar")
+                            || brand.contains("Badlion")
+                            || brand.contains("Prism")
+                            || brand.contains("Modrinth")
+                            || brand.contains("CurseForge")
+                            || brand.contains("LabyMod");
 
-                        // 1. Audit Minecraft process for connections to Discord RPC or local cheat daemon
-                        if let Some(brand) = mc_proc_map.get(&row.dw_owning_pid) {
-                            if remote_ip.is_loopback() && (6463..=6472).contains(&remote_port) {
-                                report.add(
-                                    ScanFinding::new(
-                                        "Minecraft Process Connected to Discord RPC",
-                                        FindingCategory::NetworkAndDns,
-                                        VerdictLevel::Information,
-                                        format!(
-                                            "Proces Minecrafta (PID: {}) utrzymuje aktywne połączenie IPC z Discord RPC (port: {}).",
-                                            row.dw_owning_pid, remote_port
-                                        ),
-                                    )
-                                    .with_evidence("PID procesu", row.dw_owning_pid.to_string())
-                                    .with_evidence("Lokalny port", local_port.to_string())
-                                    .with_evidence("Zdalny port RPC", remote_port.to_string()),
-                                );
-                            } else if remote_ip.is_loopback() && remote_port != 25565 && remote_port != 0 {
-                                let is_launcher_ipc = brand.contains("Feather")
-                                    || brand.contains("Dawn")
-                                    || brand.contains("Lunar")
-                                    || brand.contains("Badlion")
-                                    || brand.contains("Prism")
-                                    || brand.contains("Modrinth")
-                                    || brand.contains("CurseForge")
-                                    || brand.contains("LabyMod");
-
-                                if is_launcher_ipc {
-                                    report.add(
-                                        ScanFinding::new(
-                                            "Minecraft Client Launcher Localhost IPC",
-                                            FindingCategory::NetworkAndDns,
-                                            VerdictLevel::Information,
-                                            format!(
-                                                "Proces {} (PID: {}) utrzymuje lokalne połączenie IPC (localhost:{}:{}). Jest to standardowa komunikacja launchera (np. czat, skiny, status).",
-                                                brand, row.dw_owning_pid, remote_ip, remote_port
-                                            ),
-                                        )
-                                        .with_evidence("PID procesu", row.dw_owning_pid.to_string())
-                                        .with_evidence("Klient", brand.clone())
-                                        .with_evidence("Lokalny adres", format!("{}:{}", local_ip, local_port))
-                                        .with_evidence("Adres docelowy", format!("{}:{}", remote_ip, remote_port)),
-                                    );
-                                } else {
-                                    report.add(
-                                        ScanFinding::new(
-                                            "Minecraft Process Localhost IPC Connection",
-                                            FindingCategory::NetworkAndDns,
-                                            VerdictLevel::Warning,
-                                            format!(
-                                                "Proces Minecrafta (PID: {}) komunikuje się z lokalną usługą (localhost:{}:{}). Może to wskazywać na injector komunikujący się przez WebSockets/HTTP.",
-                                                row.dw_owning_pid, remote_ip, remote_port
-                                            ),
-                                        )
-                                        .with_evidence("PID procesu", row.dw_owning_pid.to_string())
-                                        .with_evidence("Lokalny adres", format!("{}:{}", local_ip, local_port))
-                                        .with_evidence("Adres docelowy", format!("{}:{}", remote_ip, remote_port)),
-                                    );
-                                }
-                            }
-                        }
-
-                        // 2. Detect suspicious network usage by cmd.exe (PE Injection / Process Hollowing)
-                        const MIB_TCP_STATE_CLOSED: u32 = 1;
-                        if proc_name == "cmd.exe" && row.dw_state != MIB_TCP_STATE_CLOSED {
+                        if is_launcher_ipc {
                             report.add(
                                 ScanFinding::new(
-                                    "App Has Suspicious Data Usage (Possible PE Injection/Bypass Related): cmd.exe",
+                                    "Minecraft Client Launcher Localhost IPC",
                                     FindingCategory::NetworkAndDns,
-                                    VerdictLevel::Detection,
+                                    VerdictLevel::Information,
                                     format!(
-                                        "Proces wiersza poleceń cmd.exe (PID: {}) posiada aktywne gniazdo sieciowe TCP ({}:{} -> {}:{}). Standardowy cmd.exe nie korzysta z sieci – wskazuje to na wstrzyknięcie kodu (PE Injection / Process Hollowing) lub ukrytego loadera cheata.",
-                                        row.dw_owning_pid, local_ip, local_port, remote_ip, remote_port
+                                        "Proces {} (PID: {}) utrzymuje lokalne połączenie IPC (localhost:{}:{}). Jest to standardowa komunikacja launchera (np. czat, skiny, status).",
+                                        brand, row.owning_pid, remote_ip, remote_port
                                     ),
                                 )
-                                .with_evidence("Aplikacja", "C:\\Windows\\System32\\cmd.exe".to_string())
-                                .with_evidence("PID procesu", row.dw_owning_pid.to_string())
+                                .with_evidence("PID procesu", row.owning_pid.to_string())
+                                .with_evidence("Klient", brand.clone())
                                 .with_evidence("Lokalny adres", format!("{}:{}", local_ip, local_port))
-                                .with_evidence("Zdalny adres", format!("{}:{}", remote_ip, remote_port))
-                                .with_evidence("Stan gniazda TCP", format!("{}", row.dw_state)),
+                                .with_evidence("Adres docelowy", format!("{}:{}", remote_ip, remote_port)),
+                            );
+                        } else {
+                            report.add(
+                                ScanFinding::new(
+                                    "Minecraft Process Localhost IPC Connection",
+                                    FindingCategory::NetworkAndDns,
+                                    VerdictLevel::Warning,
+                                    format!(
+                                        "Proces Minecrafta (PID: {}) komunikuje się z lokalną usługą (localhost:{}:{}). Może to wskazywać na injector komunikujący się przez WebSockets/HTTP.",
+                                        row.owning_pid, remote_ip, remote_port
+                                    ),
+                                )
+                                .with_evidence("PID procesu", row.owning_pid.to_string())
+                                .with_evidence("Lokalny adres", format!("{}:{}", local_ip, local_port))
+                                .with_evidence("Adres docelowy", format!("{}:{}", remote_ip, remote_port)),
                             );
                         }
+                    }
+                }
 
-                        // 3. Detect suspicious network activity from powershell.exe
-                        if proc_name == "powershell.exe" && row.dw_state != MIB_TCP_STATE_CLOSED {
-                            let cheat_ports = [1337, 31337, 20888, 4444];
-                            if cheat_ports.contains(&remote_port) || (remote_ip.is_loopback() && remote_port != 0) {
-                                report.add(
-                                    ScanFinding::new(
-                                        "App Has Suspicious Data Usage (Possible PE Injection/Bypass Related): powershell.exe",
-                                        FindingCategory::NetworkAndDns,
-                                        VerdictLevel::Warning,
-                                        format!(
-                                            "Proces PowerShell (PID: {}) komunikuje się przez sieć z adresem {}:{}. Weryfikacja pod kątem pobierania lub sterowania zewnętrznym narzędziem cheata.",
-                                            row.dw_owning_pid, remote_ip, remote_port
-                                        ),
-                                    )
-                                    .with_evidence("Aplikacja", "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".to_string())
-                                    .with_evidence("PID procesu", row.dw_owning_pid.to_string())
-                                    .with_evidence("Zdalny adres", format!("{}:{}", remote_ip, remote_port)),
-                                );
-                            }
-                        }
+                // 2. Detect suspicious network usage by cmd.exe (PE Injection / Process Hollowing)
+                if proc_name == "cmd.exe" {
+                    let (_, actual_path) = crate::scanner::jvm::get_process_info_by_pid(row.owning_pid);
+                    let app_evidence = if actual_path.is_empty() {
+                        "cmd.exe".to_string()
+                    } else {
+                        actual_path
+                    };
+                    report.add(
+                        ScanFinding::new(
+                            "App Has Suspicious Data Usage (Possible PE Injection/Bypass Related): cmd.exe",
+                            FindingCategory::NetworkAndDns,
+                            VerdictLevel::Detection,
+                            format!(
+                                "Proces wiersza poleceń cmd.exe (PID: {}) posiada aktywne gniazdo sieciowe TCP ({}:{} -> {}:{}). Standardowy cmd.exe nie korzysta z sieci – wskazuje to na wstrzyknięcie kodu (PE Injection / Process Hollowing) lub ukrytego loadera cheata.",
+                                row.owning_pid, local_ip, local_port, remote_ip, remote_port
+                            ),
+                        )
+                        .with_evidence("Aplikacja", app_evidence)
+                        .with_evidence("PID procesu", row.owning_pid.to_string())
+                        .with_evidence("Lokalny adres", format!("{}:{}", local_ip, local_port))
+                        .with_evidence("Zdalny adres", format!("{}:{}", remote_ip, remote_port))
+                        .with_evidence("Stan gniazda TCP", format!("{}", row.state)),
+                    );
+                }
 
-                        // 4. Check if any process is listening on common cheat ports (e.g. 1337, 31337)
-                        const MIB_TCP_STATE_LISTEN: u32 = 2;
-                        if row.dw_state == MIB_TCP_STATE_LISTEN {
-                            let cheat_ports = [1337, 31337, 20888];
-                            if cheat_ports.contains(&local_port) {
-                                report.add(
-                                    ScanFinding::new(
-                                        "Suspicious Cheat Port Listener Detected",
-                                        FindingCategory::NetworkAndDns,
-                                        VerdictLevel::Warning,
-                                        format!(
-                                            "Wykryto proces (PID: {}) nasłuchujący na podejrzanym porcie sterowania cheatami: {}.",
-                                            row.dw_owning_pid, local_port
-                                        ),
-                                    )
-                                    .with_evidence("PID procesu", row.dw_owning_pid.to_string())
-                                    .with_evidence("Port nasłuchu", local_port.to_string()),
-                                );
-                            }
-                        }
+                // 3. Detect suspicious network activity from powershell.exe
+                if proc_name == "powershell.exe" {
+                    let cheat_ports = [1337, 31337, 20888, 4444];
+                    if cheat_ports.contains(&remote_port) || (remote_ip.is_loopback() && remote_port != 0) {
+                        let (_, actual_path) = crate::scanner::jvm::get_process_info_by_pid(row.owning_pid);
+                        let app_evidence = if actual_path.is_empty() {
+                            "powershell.exe".to_string()
+                        } else {
+                            actual_path
+                        };
+                        report.add(
+                            ScanFinding::new(
+                                "App Has Suspicious Data Usage (Possible PE Injection/Bypass Related): powershell.exe",
+                                FindingCategory::NetworkAndDns,
+                                VerdictLevel::Warning,
+                                format!(
+                                    "Proces PowerShell (PID: {}) komunikuje się przez sieć z adresem {}:{}. Weryfikacja pod kątem pobierania lub sterowania zewnętrznym narzędziem cheata.",
+                                    row.owning_pid, remote_ip, remote_port
+                                ),
+                            )
+                            .with_evidence("Aplikacja", app_evidence)
+                            .with_evidence("PID procesu", row.owning_pid.to_string())
+                            .with_evidence("Zdalny adres", format!("{}:{}", remote_ip, remote_port)),
+                        );
+                    }
+                }
+
+                // 4. Check if any process is listening on common cheat ports (e.g. 1337, 31337)
+                if row.state == MIB_TCP_STATE_LISTEN {
+                    let cheat_ports = [1337, 31337, 20888];
+                    if cheat_ports.contains(&local_port) {
+                        report.add(
+                            ScanFinding::new(
+                                "Suspicious Cheat Port Listener Detected",
+                                FindingCategory::NetworkAndDns,
+                                VerdictLevel::Warning,
+                                format!(
+                                    "Wykryto proces (PID: {}) nasłuchujący na podejrzanym porcie sterowania cheatami: {}.",
+                                    row.owning_pid, local_port
+                                ),
+                            )
+                            .with_evidence("PID procesu", row.owning_pid.to_string())
+                            .with_evidence("Port nasłuchu", local_port.to_string()),
+                        );
                     }
                 }
             }
@@ -304,8 +476,8 @@ pub fn scan_active_connections(report: &mut ScanReport) {
     check_cmd_module_injection(report, &proc_map);
 }
 
-fn get_system_process_map() -> std::collections::HashMap<u32, String> {
-    let mut map = std::collections::HashMap::new();
+fn get_system_process_map() -> HashMap<u32, String> {
+    let mut map = HashMap::new();
     unsafe {
         let snapshot = windows_sys::Win32::System::Diagnostics::ToolHelp::CreateToolhelp32Snapshot(
             windows_sys::Win32::System::Diagnostics::ToolHelp::TH32CS_SNAPPROCESS,
@@ -334,14 +506,32 @@ fn get_system_process_map() -> std::collections::HashMap<u32, String> {
 
 fn check_cmd_module_injection(
     report: &mut ScanReport,
-    proc_map: &std::collections::HashMap<u32, String>,
+    proc_map: &HashMap<u32, String>,
 ) {
+    let sys_root = std::env::var("SystemRoot")
+        .unwrap_or_else(|_| "C:\\Windows".to_string())
+        .to_lowercase();
+    let system32_prefix = format!("{}\\system32\\", sys_root);
+    let syswow64_prefix = format!("{}\\syswow64\\", sys_root);
+
     for (pid, name) in proc_map {
+        // Modern Windows 11 Store/WinUI CalculatorApp.exe legitimately loads network DLLs.
+        if name.eq_ignore_ascii_case("calculatorapp.exe") {
+            continue;
+        }
+
         let is_non_network_host = name.eq_ignore_ascii_case("cmd.exe")
             || name.eq_ignore_ascii_case("notepad.exe")
             || name.eq_ignore_ascii_case("calc.exe");
 
         if is_non_network_host {
+            // Skip modern Windows 11 Store / WinUI Notepad residing under WindowsApps
+            let (_, proc_path) = crate::scanner::jvm::get_process_info_by_pid(*pid);
+            let proc_path_lower = proc_path.to_lowercase();
+            if proc_path_lower.contains("\\windowsapps\\") {
+                continue;
+            }
+
             unsafe {
                 let snapshot = windows_sys::Win32::System::Diagnostics::ToolHelp::CreateToolhelp32Snapshot(
                     windows_sys::Win32::System::Diagnostics::ToolHelp::TH32CS_SNAPMODULE
@@ -361,15 +551,26 @@ fn check_cmd_module_injection(
                             if mod_name == "ws2_32.dll" || mod_name == "wininet.dll" || mod_name == "winhttp.dll" {
                                 let path_len = entry.szExePath.iter().position(|&c| c == 0).unwrap_or(entry.szExePath.len());
                                 let mod_path = String::from_utf16_lossy(&entry.szExePath[..path_len]);
+                                let mod_path_lower = mod_path.to_lowercase();
+                                let from_system_dir = mod_path_lower.starts_with(&system32_prefix)
+                                    || mod_path_lower.starts_with(&syswow64_prefix);
+
+                                // Stock Windows 11 console/shell extensions and modern Notepad can legitimately load
+                                // system network DLLs; downgrade to Warning for manual screenshare verification.
+                                let note = if from_system_dir {
+                                    "Biblioteka pochodzi z katalogu systemowego (możliwy legalny komponent powłoki/Win11 – wymaga weryfikacji)."
+                                } else {
+                                    "Biblioteka pochodzi SPOZA katalogu systemowego Windows – wysokie podejrzenie DLL hijacking / PE Injection."
+                                };
 
                                 report.add(
                                     ScanFinding::new(
-                                        format!("Winsock Network Module Injected into {} (PE Injection Detected)", name),
+                                        format!("Network Module Loaded in {} (Review for Possible Injection)", name),
                                         FindingCategory::TamperingAndAntiForensics,
-                                        VerdictLevel::Detection,
+                                        VerdictLevel::Warning,
                                         format!(
-                                            "W procesie {} (PID: {}) wykryto załadowany moduł sieciowy {}. Czysty proces {} nie korzysta z sieci. Jest to bezpośredni dowód na PE Injection / wstrzyknięcie złośliwego kodu.",
-                                            name, pid, mod_name, name
+                                            "W procesie {} (PID: {}) wykryto załadowany moduł sieciowy {}. {}",
+                                            name, pid, mod_name, note
                                         ),
                                     )
                                     .with_evidence("Proces docelowy", name.clone())
@@ -393,12 +594,17 @@ fn check_cmd_module_injection(
 }
 
 pub fn check_hosts_file_integrity(report: &mut ScanReport) {
-    let hosts_path = std::path::Path::new("C:\\Windows\\System32\\drivers\\etc\\hosts");
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let hosts_path = std::path::PathBuf::from(&sys_root)
+        .join("System32")
+        .join("drivers")
+        .join("etc")
+        .join("hosts");
     if !hosts_path.exists() {
         return;
     }
 
-    let mtime = std::fs::metadata(hosts_path)
+    let mtime = std::fs::metadata(&hosts_path)
         .and_then(|m| m.modified())
         .ok();
     let (mod_time_str, in_current_session) = if let Some(st) = mtime {
@@ -410,16 +616,30 @@ pub fn check_hosts_file_integrity(report: &mut ScanReport) {
         ("Nieznany".to_string(), false)
     };
 
-    let content = match std::fs::read_to_string(hosts_path) {
+    let content = match std::fs::read_to_string(&hosts_path) {
         Ok(c) => c,
         Err(_) => return,
     };
 
-    scan_hosts_text(&content, &mod_time_str, in_current_session, report);
+    let hosts_path_str = hosts_path.to_string_lossy().to_string();
+    scan_hosts_text_with_path(&content, &hosts_path_str, &mod_time_str, in_current_session, report);
 }
 
+#[allow(dead_code)]
 fn scan_hosts_text(
     content: &str,
+    mod_time_str: &str,
+    in_current_session: bool,
+    report: &mut ScanReport,
+) {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let default_path = format!("{}\\System32\\drivers\\etc\\hosts", sys_root);
+    scan_hosts_text_with_path(content, &default_path, mod_time_str, in_current_session, report);
+}
+
+fn scan_hosts_text_with_path(
+    content: &str,
+    hosts_path_str: &str,
     mod_time_str: &str,
     in_current_session: bool,
     report: &mut ScanReport,
@@ -449,21 +669,28 @@ fn scan_hosts_text(
         "breeze.rip",
     ];
 
-    let mut custom_entries_count = 0;
+    let mut custom_entries_count = 0usize;
 
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for raw_line in content.lines() {
+        // Strip inline `#` comments BEFORE parsing IP and hostnames
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
             continue;
         }
 
         // Split line into IP and hostname parts
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 2 {
             continue;
         }
 
         let ip = parts[0];
+        let is_loopback_or_sinkhole = ip == "127.0.0.1"
+            || ip == "0.0.0.0"
+            || ip == "::1"
+            || ip == "::"
+            || ip.parse::<IpAddr>().map(|a| a.is_loopback() || a.is_unspecified()).unwrap_or(false);
+
         for &domain in &parts[1..] {
             let domain_lower = domain.to_lowercase();
 
@@ -494,7 +721,7 @@ fn scan_hosts_text(
                         )
                     };
 
-                    let title = if ip == "127.0.0.1" || ip == "0.0.0.0" {
+                    let title = if is_loopback_or_sinkhole {
                         "Anti-Cheat / Mojang Auth Domain Blocked in Hosts File"
                     } else {
                         "DNS Spoofing / Mock Authentication Server in Hosts File"
@@ -512,7 +739,7 @@ fn scan_hosts_text(
                         )
                         .with_evidence("Przekierowana domena", domain_lower.clone())
                         .with_evidence("Adres IP docelowy", ip.to_string())
-                        .with_evidence("Ścieżka pliku hosts", "C:\\Windows\\System32\\drivers\\etc\\hosts".to_string())
+                        .with_evidence("Ścieżka pliku hosts", hosts_path_str.to_string())
                         .with_evidence("Czas modyfikacji pliku", mod_time_str.to_string())
                         .with_evidence("Stan sesji", scope_desc.to_string()),
                     );
@@ -535,7 +762,7 @@ fn scan_hosts_text(
                         )
                         .with_evidence("Domena cheata", domain_lower.clone())
                         .with_evidence("Adres IP docelowy", ip.to_string())
-                        .with_evidence("Ścieżka pliku hosts", "C:\\Windows\\System32\\drivers\\etc\\hosts".to_string())
+                        .with_evidence("Ścieżka pliku hosts", hosts_path_str.to_string())
                         .with_evidence("Czas modyfikacji pliku", mod_time_str.to_string()),
                     );
                     break;
@@ -544,7 +771,7 @@ fn scan_hosts_text(
         }
     }
 
-    if custom_entries_count > 0 && report.findings.iter().all(|f| f.name != "Custom Hosts File Redirections Present") {
+    if custom_entries_count > 0 && report.findings.iter().all(|f| f.name != "Custom Hosts File Entries Present") {
         report.add(
             ScanFinding::new(
                 "Custom Hosts File Entries Present",
@@ -582,5 +809,34 @@ mod tests {
         let titles: Vec<&str> = report.findings.iter().map(|f| f.name.as_str()).collect();
         assert!(titles.contains(&"Anti-Cheat / Mojang Auth Domain Blocked in Hosts File"));
         assert!(titles.contains(&"Cheat Authentication Server Spoofing in Hosts File"));
+    }
+
+    #[test]
+    fn test_hosts_inline_comments_and_ipv6_loopback() {
+        let hosts_content = r#"
+127.0.0.1 localhost # do not block vape.gg or detect.ac in comment
+::1       detect.ac # ipv6 loopback block
+"#;
+        let mut report = ScanReport::new(true);
+        scan_hosts_text(hosts_content, "2026-10-04 12:00:00", true, &mut report);
+
+        assert!(
+            report.findings.iter().all(|f| f.name != "Cheat Authentication Server Spoofing in Hosts File"),
+            "Inline comment mentioning vape.gg must not trigger detection"
+        );
+        assert!(
+            report.findings.iter().any(|f| f.name == "Anti-Cheat / Mojang Auth Domain Blocked in Hosts File"),
+            "::1 must be treated as loopback blocking"
+        );
+    }
+
+    #[test]
+    fn test_dns_domain_matching_avoids_substrings() {
+        assert!(domain_matches_cheat_list("vape.gg", "vape.gg"));
+        assert!(domain_matches_cheat_list("api.vape.gg", "vape.gg"));
+        assert!(!domain_matches_cheat_list("antivape.gg", "vape.gg"));
+        assert!(!domain_matches_cheat_list("vape.gg.example.com", "vape.gg"));
+        assert!(domain_matches_cheat_list("ravenbplus.com", "ravenbplus"));
+        assert!(!domain_matches_cheat_list("notravenbplus.com", "ravenbplus"));
     }
 }

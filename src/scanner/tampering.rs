@@ -1,7 +1,11 @@
 use crate::report::{FindingCategory, ScanFinding, ScanReport, VerdictLevel};
+use std::io::Read;
 use std::mem::zeroed;
+use std::sync::OnceLock;
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
+    QUERY_SERVICE_CONFIGW, SC_MANAGER_CONNECT, SERVICE_DISABLED, SERVICE_QUERY_CONFIG,
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
 };
 
@@ -55,6 +59,7 @@ pub fn check_system_tampering(report: &mut ScanReport) {
     check_system_time_manipulation(report);
     check_loaded_kernel_drivers(report);
     check_system_code_integrity(report);
+    check_custom_root_ca_certificates(report);
     check_clear_explorer_tampering(report);
 }
 
@@ -93,7 +98,32 @@ fn check_system_boot_and_uptime(report: &mut ScanReport) {
     }
 }
 
+fn is_service_disabled(service: windows_sys::Win32::System::Services::SC_HANDLE) -> Option<bool> {
+    unsafe {
+        let mut bytes_needed = 0u32;
+        let _ = QueryServiceConfigW(service, std::ptr::null_mut(), 0, &mut bytes_needed);
+        if bytes_needed == 0 || bytes_needed > 64 * 1024 {
+            return None;
+        }
+        let usize_len = (bytes_needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; usize_len];
+        let cfg_ptr = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
+        if QueryServiceConfigW(
+            service,
+            cfg_ptr,
+            (buf.len() * std::mem::size_of::<usize>()) as u32,
+            &mut bytes_needed,
+        ) != 0
+        {
+            return Some((*cfg_ptr).dwStartType == SERVICE_DISABLED);
+        }
+    }
+    None
+}
+
 fn check_forensic_services(report: &mut ScanReport) {
+    const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+
     let services = [
         ("SysMain", "SysMain (Prefetch/SuperFetch Service)", VerdictLevel::Warning),
         ("PcaSvc", "Program Compatibility Assistant (PcaSvc)", VerdictLevel::Information),
@@ -111,18 +141,56 @@ fn check_forensic_services(report: &mut ScanReport) {
 
         for (svc_name, display_name, severity) in &services {
             let svc_w: Vec<u16> = format!("{}\0", svc_name).encode_utf16().collect();
-            let service = OpenServiceW(scm, svc_w.as_ptr(), SERVICE_QUERY_STATUS);
+            let mut has_config_access = true;
+            let mut service = OpenServiceW(
+                scm,
+                svc_w.as_ptr(),
+                SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+            );
 
             if service.is_null() {
-                report.add(
-                    ScanFinding::new(
-                        format!("Critical Service Missing: {}", svc_name),
-                        FindingCategory::TamperingAndAntiForensics,
-                        *severity,
-                        format!("Service {} could not be queried or has been uninstalled.", display_name),
-                    )
-                    .with_evidence("Service", svc_name.to_string()),
-                );
+                has_config_access = false;
+                service = OpenServiceW(scm, svc_w.as_ptr(), SERVICE_QUERY_STATUS);
+            }
+
+            if service.is_null() {
+                let err = GetLastError();
+                // Only report a missing service when SCM explicitly confirms it does not exist (1060).
+                // ERROR_ACCESS_DENIED (5) occurs normally for protected services under non-elevated tokens.
+                if err == ERROR_SERVICE_DOES_NOT_EXIST {
+                    report.add(
+                        ScanFinding::new(
+                            format!("Critical Service Missing: {}", svc_name),
+                            FindingCategory::TamperingAndAntiForensics,
+                            *severity,
+                            format!("Service {} does not exist or has been uninstalled.", display_name),
+                        )
+                        .with_evidence("Service", svc_name.to_string())
+                        .with_evidence("Win32 Error", err.to_string()),
+                    );
+                }
+                continue;
+            }
+
+            // W32Time defaults to Manual Trigger Start on Windows and is normally stopped between syncs.
+            // Only flag W32Time if its start type is explicitly SERVICE_DISABLED.
+            if *svc_name == "W32Time" {
+                if has_config_access && is_service_disabled(service) == Some(true) {
+                    report.add(
+                        ScanFinding::new(
+                            "Forensic Service Disabled: W32Time",
+                            FindingCategory::TamperingAndAntiForensics,
+                            VerdictLevel::Warning,
+                            format!(
+                                "{} is explicitly disabled (SERVICE_DISABLED). Attackers sometimes disable W32Time before rolling back the system clock.",
+                                display_name
+                            ),
+                        )
+                        .with_evidence("Service", "W32Time".to_string())
+                        .with_evidence("StartType", "SERVICE_DISABLED (4)".to_string()),
+                    );
+                }
+                CloseServiceHandle(service);
                 continue;
             }
 
@@ -179,116 +247,279 @@ type EvtRenderFn = unsafe extern "system" fn(
     property_count: *mut u32,
 ) -> i32;
 
-fn check_event_log_clearing(report: &mut ScanReport) {
-    unsafe {
-        let wevtapi = windows_sys::Win32::System::LibraryLoader::LoadLibraryA(
-            b"wevtapi.dll\0".as_ptr(),
-        );
-        if wevtapi.is_null() {
-            return;
+struct EvtHandleGuard {
+    handle: EvtHandle,
+    close_fn: EvtCloseFn,
+}
+
+impl EvtHandleGuard {
+    fn new(handle: EvtHandle, close_fn: EvtCloseFn) -> Option<Self> {
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self { handle, close_fn })
         }
+    }
 
-        let p_query = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            wevtapi,
-            b"EvtQuery\0".as_ptr(),
-        );
-        let p_next = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            wevtapi,
-            b"EvtNext\0".as_ptr(),
-        );
-        let p_close = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            wevtapi,
-            b"EvtClose\0".as_ptr(),
-        );
-        let p_render = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            wevtapi,
-            b"EvtRender\0".as_ptr(),
-        );
+    fn raw(&self) -> EvtHandle {
+        self.handle
+    }
+}
 
-        if let (Some(f_query), Some(f_next), Some(f_close), Some(f_render)) = (p_query, p_next, p_close, p_render) {
-            let evt_query: EvtQueryFn = std::mem::transmute(f_query);
-            let evt_next: EvtNextFn = std::mem::transmute(f_next);
-            let evt_close: EvtCloseFn = std::mem::transmute(f_close);
-            let evt_render: EvtRenderFn = std::mem::transmute(f_render);
+impl Drop for EvtHandleGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                (self.close_fn)(self.handle);
+            }
+        }
+    }
+}
 
-            let checks = [
-                ("Security", "*[System[(EventID=1102)]]", 1102, "The audit log was cleared"),
-                ("System", "*[System[(EventID=104)]]", 104, "The log file was cleared"),
-            ];
+struct WevtApi {
+    evt_query: EvtQueryFn,
+    evt_next: EvtNextFn,
+    evt_close: EvtCloseFn,
+    evt_render: EvtRenderFn,
+}
 
-            const EVT_QUERY_CHANNEL_PATH: u32 = 0x1;
-            const EVT_QUERY_REVERSE_DIRECTION: u32 = 0x200;
-            let query_flags = EVT_QUERY_CHANNEL_PATH | EVT_QUERY_REVERSE_DIRECTION;
+static WEVT_API: OnceLock<Option<WevtApi>> = OnceLock::new();
 
-            for (channel, query, event_id, desc) in checks {
-                let chan_w: Vec<u16> = format!("{}\0", channel).encode_utf16().collect();
-                let query_w: Vec<u16> = format!("{}\0", query).encode_utf16().collect();
+fn get_wevt_api() -> Option<&'static WevtApi> {
+    WEVT_API
+        .get_or_init(|| unsafe {
+            let wevtapi = windows_sys::Win32::System::LibraryLoader::LoadLibraryA(
+                b"wevtapi.dll\0".as_ptr(),
+            );
+            if wevtapi.is_null() {
+                return None;
+            }
+            let p_query = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                wevtapi,
+                b"EvtQuery\0".as_ptr(),
+            );
+            let p_next = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                wevtapi,
+                b"EvtNext\0".as_ptr(),
+            );
+            let p_close = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                wevtapi,
+                b"EvtClose\0".as_ptr(),
+            );
+            let p_render = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                wevtapi,
+                b"EvtRender\0".as_ptr(),
+            );
 
-                let h_query = evt_query(
-                    std::ptr::null_mut(),
-                    chan_w.as_ptr(),
-                    query_w.as_ptr(),
-                    query_flags,
-                );
-
-                if !h_query.is_null() {
-                    let mut events: [EvtHandle; 1] = [std::ptr::null_mut()];
-                    let mut returned = 0u32;
-
-                    if evt_next(h_query, 1, events.as_mut_ptr(), 500, 0, &mut returned) != 0 && returned > 0 {
-                        let h_event = events[0];
-                        let mut time_str = "Zarejestrowano w dzienniku zdarzeń".to_string();
-
-                        // Attempt to render event XML and extract timestamp
-                        let mut buf = [0u16; 2048];
-                        let mut used = 0u32;
-                        let mut prop_count = 0u32;
-                        if evt_render(
-                            std::ptr::null_mut(),
-                            h_event,
-                            1, // EvtRenderEventXml
-                            (buf.len() * 2) as u32,
-                            buf.as_mut_ptr() as *mut std::ffi::c_void,
-                            &mut used,
-                            &mut prop_count,
-                        ) != 0 && used > 0 {
-                            let xml_len = (used as usize / 2).saturating_sub(1);
-                            let xml_text = String::from_utf16_lossy(&buf[..xml_len]);
-                            if let Some(pos) = xml_text.find("SystemTime='") {
-                                if let Some(end) = xml_text[pos + 12..].find('\'') {
-                                    time_str = xml_text[pos + 12..pos + 12 + end].to_string();
-                                }
-                            } else if let Some(pos) = xml_text.find("SystemTime=\"") {
-                                if let Some(end) = xml_text[pos + 12..].find('"') {
-                                    time_str = xml_text[pos + 12..pos + 12 + end].to_string();
-                                }
-                            }
-                        }
-
-                        evt_close(h_event);
-
-                        report.add(
-                            ScanFinding::new(
-                                format!("Windows Event Log Cleared (Event ID {})", event_id),
-                                FindingCategory::TamperingAndAntiForensics,
-                                VerdictLevel::Detection,
-                                format!(
-                                    "Wykryto wyczyszczenie dziennika zdarzeń '{}' ({}). Jest to krytyczny wskaźnik użycia narzędzia typu cleaner lub polecenia wevtutil cl.",
-                                    channel, desc
-                                ),
-                            )
-                            .with_evidence("Dziennik zdarzeń", channel.to_string())
-                            .with_evidence("Identyfikator zdarzenia", format!("{} ({})", event_id, desc))
-                            .with_evidence("Czas zdarzenia (SystemTime)", time_str),
-                        );
-                    }
-
-                    evt_close(h_query);
+            match (p_query, p_next, p_close, p_render) {
+                (Some(f_query), Some(f_next), Some(f_close), Some(f_render)) => Some(WevtApi {
+                    evt_query: std::mem::transmute(f_query),
+                    evt_next: std::mem::transmute(f_next),
+                    evt_close: std::mem::transmute(f_close),
+                    evt_render: std::mem::transmute(f_render),
+                }),
+                _ => {
+                    windows_sys::Win32::Foundation::FreeLibrary(wevtapi);
+                    None
                 }
+            }
+        })
+        .as_ref()
+}
+
+impl WevtApi {
+    fn query(&self, channel: &str, xpath: &str) -> Option<EvtHandleGuard> {
+        const EVT_QUERY_CHANNEL_PATH: u32 = 0x1;
+        const EVT_QUERY_REVERSE_DIRECTION: u32 = 0x200;
+
+        let chan_w: Vec<u16> = format!("{}\0", channel).encode_utf16().collect();
+        let query_w: Vec<u16> = format!("{}\0", xpath).encode_utf16().collect();
+
+        let raw = unsafe {
+            (self.evt_query)(
+                std::ptr::null_mut(),
+                chan_w.as_ptr(),
+                query_w.as_ptr(),
+                EVT_QUERY_CHANNEL_PATH | EVT_QUERY_REVERSE_DIRECTION,
+            )
+        };
+        EvtHandleGuard::new(raw, self.evt_close)
+    }
+
+    fn next_batch(&self, query: &EvtHandleGuard, batch_size: usize) -> Vec<EvtHandleGuard> {
+        let mut raw_events = vec![std::ptr::null_mut(); batch_size];
+        let mut returned = 0u32;
+        let ok = unsafe {
+            (self.evt_next)(
+                query.raw(),
+                batch_size as u32,
+                raw_events.as_mut_ptr(),
+                500,
+                0,
+                &mut returned,
+            )
+        };
+        if ok == 0 || returned == 0 {
+            return Vec::new();
+        }
+        let count = (returned as usize).min(batch_size);
+        raw_events[..count]
+            .iter()
+            .filter_map(|&h| EvtHandleGuard::new(h, self.evt_close))
+            .collect()
+    }
+
+    fn render_xml(&self, event: &EvtHandleGuard) -> Option<String> {
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+        const EVT_RENDER_EVENT_XML: u32 = 1;
+        const MAX_XML_BYTES: usize = 512 * 1024;
+
+        let mut buf = vec![0u16; 4096];
+        let mut used = 0u32;
+        let mut prop_count = 0u32;
+
+        let ok = unsafe {
+            (self.evt_render)(
+                std::ptr::null_mut(),
+                event.raw(),
+                EVT_RENDER_EVENT_XML,
+                (buf.len() * 2) as u32,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                &mut used,
+                &mut prop_count,
+            )
+        };
+
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_INSUFFICIENT_BUFFER || used == 0 || (used as usize) > MAX_XML_BYTES {
+                return None;
+            }
+            buf.resize((used as usize).div_ceil(2), 0u16);
+            used = 0;
+            let retry_ok = unsafe {
+                (self.evt_render)(
+                    std::ptr::null_mut(),
+                    event.raw(),
+                    EVT_RENDER_EVENT_XML,
+                    (buf.len() * 2) as u32,
+                    buf.as_mut_ptr() as *mut std::ffi::c_void,
+                    &mut used,
+                    &mut prop_count,
+                )
+            };
+            if retry_ok == 0 || used == 0 {
+                return None;
             }
         }
 
-        windows_sys::Win32::Foundation::FreeLibrary(wevtapi);
+        if used == 0 {
+            return None;
+        }
+        let xml_len = ((used as usize) / 2).saturating_sub(1).min(buf.len());
+        Some(String::from_utf16_lossy(&buf[..xml_len]))
+    }
+}
+
+fn check_event_log_clearing(report: &mut ScanReport) {
+    let Some(api) = get_wevt_api() else {
+        return;
+    };
+
+    let checks = [
+        ("Security", "*[System[(EventID=1102)]]", 1102, "The audit log was cleared"),
+        ("System", "*[System[(EventID=104)]]", 104, "The log file was cleared"),
+    ];
+
+    let boot_secs = crate::scanner::forensics::get_boot_unix_timestamp();
+    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    const RECENT_WINDOW_SECS: u64 = 24 * 3600;
+    const MAX_EVENTS_PER_CHANNEL: usize = 64;
+
+    for (channel, query, event_id, desc) in checks {
+        let Some(h_query) = api.query(channel, query) else {
+            continue;
+        };
+
+        let mut inspected = 0usize;
+        let mut reported_channel = false;
+
+        while inspected < MAX_EVENTS_PER_CHANNEL && !reported_channel {
+            let batch = api.next_batch(&h_query, 16);
+            if batch.is_empty() {
+                break;
+            }
+
+            for h_event in batch {
+                inspected += 1;
+                let Some(xml_text) = api.render_xml(&h_event) else {
+                    continue;
+                };
+
+                let time_opt = extract_xml_system_time(&xml_text);
+                let mut is_current_or_recent = false;
+                let mut is_older_than_30_days = false;
+                let mut time_display = time_opt
+                    .clone()
+                    .unwrap_or_else(|| "Zarejestrowano w dzienniku zdarzeń".to_string());
+
+                if let Some(ref t_str) = time_opt {
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t_str) {
+                        let unix_secs = dt.timestamp().max(0) as u64;
+                        let in_session = unix_secs >= boot_secs.saturating_sub(60);
+                        let in_24h = now_secs.saturating_sub(unix_secs) <= RECENT_WINDOW_SECS;
+                        is_current_or_recent = in_session || in_24h;
+                        is_older_than_30_days = now_secs.saturating_sub(unix_secs) > 30 * 86400;
+                        let local_dt: chrono::DateTime<chrono::Local> =
+                            dt.with_timezone(&chrono::Local);
+                        time_display = local_dt.format("%Y-%m-%d %H:%M:%S").to_string();
+                    }
+                }
+
+                if is_current_or_recent {
+                    report.add(
+                        ScanFinding::new(
+                            format!("Windows Event Log Cleared (Event ID {})", event_id),
+                            FindingCategory::TamperingAndAntiForensics,
+                            VerdictLevel::Detection,
+                            format!(
+                                "Wykryto niedawne wyczyszczenie dziennika zdarzeń '{}' ({}) w bieżącej sesji lub w ciągu ostatnich 24h. Jest to krytyczny wskaźnik użycia narzędzia typu cleaner lub polecenia wevtutil cl.",
+                                channel, desc
+                            ),
+                        )
+                        .with_evidence("Dziennik zdarzeń", channel.to_string())
+                        .with_evidence("Identyfikator zdarzenia", format!("{} ({})", event_id, desc))
+                        .with_evidence("Czas zdarzenia (SystemTime)", time_display)
+                        .with_evidence("Okno czasowe", "Bieżąca sesja / ostatnie 24h".to_string()),
+                    );
+                    reported_channel = true;
+                    break;
+                } else if !is_older_than_30_days {
+                    // Older than current session and 24h: log as Information only (never a ban)
+                    report.add(
+                        ScanFinding::new(
+                            format!("Historical Windows Event Log Clear (Event ID {})", event_id),
+                            FindingCategory::WindowsForensics,
+                            VerdictLevel::Information,
+                            format!(
+                                "Dziennik zdarzeń '{}' zawiera historyczny wpis o wyczyszczeniu ({}) spoza bieżącej sesji (o: {}).",
+                                channel, desc, time_display
+                            ),
+                        )
+                        .with_evidence("Dziennik zdarzeń", channel.to_string())
+                        .with_evidence("Identyfikator zdarzenia", format!("{} ({})", event_id, desc))
+                        .with_evidence("Czas zdarzenia (SystemTime)", time_display)
+                        .with_evidence("Okno czasowe", "Historyczne (spoza bieżącej sesji)".to_string()),
+                    );
+                    reported_channel = true;
+                    break;
+                } else {
+                    // Reverse chronological order: all remaining events are even older
+                    reported_channel = true;
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -306,323 +537,262 @@ fn extract_xml_system_time(xml: &str) -> Option<String> {
 }
 
 pub fn check_event_id_7045_drivers(report: &mut ScanReport) {
-    unsafe {
-        let wevtapi = windows_sys::Win32::System::LibraryLoader::LoadLibraryA(
-            b"wevtapi.dll\0".as_ptr(),
-        );
-        if wevtapi.is_null() {
-            return;
+    let Some(api) = get_wevt_api() else {
+        return;
+    };
+
+    let Some(h_query) = api.query("System", "*[System[(EventID=7045)]]") else {
+        return;
+    };
+
+    let boot_secs = crate::scanner::forensics::get_boot_unix_timestamp();
+    let mut reported_services = std::collections::HashSet::new();
+    let mut inspected = 0usize;
+    let mut reached_prior_session = false;
+    const MAX_7045_EVENTS: usize = 256;
+
+    while inspected < MAX_7045_EVENTS && !reached_prior_session {
+        let batch = api.next_batch(&h_query, 64);
+        if batch.is_empty() {
+            break;
         }
 
-        let p_query = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            wevtapi,
-            b"EvtQuery\0".as_ptr(),
-        );
-        let p_next = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            wevtapi,
-            b"EvtNext\0".as_ptr(),
-        );
-        let p_close = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            wevtapi,
-            b"EvtClose\0".as_ptr(),
-        );
-        let p_render = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            wevtapi,
-            b"EvtRender\0".as_ptr(),
-        );
+        for h_event in batch {
+            inspected += 1;
+            let Some(xml_text) = api.render_xml(&h_event) else {
+                continue;
+            };
 
-        if let (Some(f_query), Some(f_next), Some(f_close), Some(f_render)) = (p_query, p_next, p_close, p_render) {
-            let evt_query: EvtQueryFn = std::mem::transmute(f_query);
-            let evt_next: EvtNextFn = std::mem::transmute(f_next);
-            let evt_close: EvtCloseFn = std::mem::transmute(f_close);
-            let evt_render: EvtRenderFn = std::mem::transmute(f_render);
+            let service_name = extract_xml_data_val(&xml_text, "ServiceName").unwrap_or_default();
+            let raw_image_path = extract_xml_data_val(&xml_text, "ImagePath").unwrap_or_default();
+            let service_type = extract_xml_data_val(&xml_text, "ServiceType").unwrap_or_default();
+            let time_created_str = extract_xml_system_time(&xml_text);
 
-            const EVT_QUERY_CHANNEL_PATH: u32 = 0x1;
-            const EVT_QUERY_REVERSE_DIRECTION: u32 = 0x200;
-            let query_flags = EVT_QUERY_CHANNEL_PATH | EVT_QUERY_REVERSE_DIRECTION;
+            let clean_path = crate::scanner::forensics::normalize_device_path(&raw_image_path);
+            let lower_path = clean_path.to_lowercase();
+            let lower_svc = service_name.to_lowercase();
+            let lower_type = service_type.to_lowercase();
 
-            let chan_w: Vec<u16> = "System\0".encode_utf16().collect();
-            let query_w: Vec<u16> = "*[System[(EventID=7045)]]\0".encode_utf16().collect();
+            // Determine if event occurred in the current session
+            let mut is_current_session = false;
+            let mut time_display = time_created_str
+                .clone()
+                .unwrap_or_else(|| "Nieznany".to_string());
 
-            let h_query = evt_query(
-                std::ptr::null_mut(),
-                chan_w.as_ptr(),
-                query_w.as_ptr(),
-                query_flags,
-            );
+            if let Some(ref t_str) = time_created_str {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t_str) {
+                    let unix_secs = dt.timestamp().max(0) as u64;
+                    is_current_session = unix_secs >= boot_secs.saturating_sub(60);
+                    let local_dt: chrono::DateTime<chrono::Local> =
+                        dt.with_timezone(&chrono::Local);
+                    time_display = local_dt.format("%Y-%m-%d %H:%M:%S").to_string();
 
-            if !h_query.is_null() {
-                let mut events: [EvtHandle; 64] = [std::ptr::null_mut(); 64];
-                let mut returned = 0u32;
-
-                if evt_next(h_query, 64, events.as_mut_ptr(), 500, 0, &mut returned) != 0 && returned > 0 {
-                    let mut reported_services = std::collections::HashSet::new();
-
-                    for i in 0..returned as usize {
-                        let h_event = events[i];
-                        let mut buf = [0u16; 4096];
-                        let mut used = 0u32;
-                        let mut prop_count = 0u32;
-
-                        if evt_render(
-                            std::ptr::null_mut(),
-                            h_event,
-                            1, // EvtRenderEventXml
-                            (buf.len() * 2) as u32,
-                            buf.as_mut_ptr() as *mut std::ffi::c_void,
-                            &mut used,
-                            &mut prop_count,
-                        ) != 0 && used > 0 {
-                            let xml_len = (used as usize / 2).saturating_sub(1);
-                            let xml_text = String::from_utf16_lossy(&buf[..xml_len]);
-
-                            let service_name = extract_xml_data_val(&xml_text, "ServiceName").unwrap_or_default();
-                            let raw_image_path = extract_xml_data_val(&xml_text, "ImagePath").unwrap_or_default();
-                            let service_type = extract_xml_data_val(&xml_text, "ServiceType").unwrap_or_default();
-                            let time_created_str = extract_xml_system_time(&xml_text);
-
-                            let clean_path = crate::scanner::forensics::normalize_device_path(&raw_image_path);
-                            let lower_path = clean_path.to_lowercase();
-                            let lower_svc = service_name.to_lowercase();
-                            let lower_type = service_type.to_lowercase();
-
-                            // Determine if event occurred in the current session
-                            let mut is_current_session = false;
-                            let mut time_display = time_created_str.clone().unwrap_or_else(|| "Nieznany".to_string());
-
-                            if let Some(ref t_str) = time_created_str {
-                                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t_str) {
-                                    let unix_secs = dt.timestamp().max(0) as u64;
-                                    let boot_secs = crate::scanner::forensics::get_boot_unix_timestamp();
-                                    is_current_session = unix_secs >= boot_secs.saturating_sub(60);
-                                    let local_dt: chrono::DateTime<chrono::Local> = dt.with_timezone(&chrono::Local);
-                                    time_display = local_dt.format("%Y-%m-%d %H:%M:%S").to_string();
-                                }
-                            }
-
-                            // 1. Check for match against known vulnerable BYOVD drivers
-                            let mut matched_vuln = None;
-                            for info in KNOWN_VULNERABLE_DRIVERS {
-                                let driver_base = info.driver_name.strip_suffix(".sys").unwrap_or(info.driver_name);
-                                if lower_path.ends_with(info.driver_name)
-                                    || lower_svc == info.driver_name
-                                    || lower_svc == driver_base
-                                {
-                                    matched_vuln = Some(*info);
-                                    break;
-                                }
-                            }
-
-                            if let Some(vuln) = matched_vuln {
-                                // Ignore driver installations from prior system boot sessions
-                                if !is_current_session {
-                                    continue;
-                                }
-
-                                if reported_services.insert(format!("vuln_{}", vuln.driver_name)) {
-                                    let verdict = VerdictLevel::Detection;
-                                    let title = format!("Vulnerable Kernel Driver Service Installed (Event ID 7045): {}", vuln.driver_name);
-                                    let session_desc = "w BIEŻĄCEJ SESJI gry (Active Gaming Session)";
-
-                                    report.add(
-                                        ScanFinding::new(
-                                            title,
-                                            FindingCategory::TamperingAndAntiForensics,
-                                            verdict,
-                                            format!(
-                                                "Wykryto rejestrację podatnego sterownika jądra (BYOVD) w Dzienniku Zdarzeń System {} (o: {}): {}. Sterownik ten mógł zostać wyładowany przed sprawdzeniem screenshare (sc stop / sc delete), jednak rejestr zdarzeń zachował trwały dowód jego instalacji. {}",
-                                                session_desc, time_display, vuln.driver_name, vuln.threat_description
-                                            ),
-                                        )
-                                        .with_evidence("Nazwa usługi (ServiceName)", service_name)
-                                        .with_evidence("Ścieżka pliku sterownika (ImagePath)", clean_path)
-                                        .with_evidence("Czas instalacji (TimeCreated)", time_display)
-                                        .with_evidence("Status sesji", "BIEŻĄCA SESJA SYSTEMU (Active Session)".to_string())
-                                        .with_evidence("Wektor ataku / Podatność", vuln.cve_or_vector.to_string())
-                                        .with_evidence("Opis podatności", vuln.threat_description.to_string()),
-                                    );
-                                }
-                            } else if is_current_session && (lower_type.contains("driver") || lower_path.ends_with(".sys")) {
-                                // 2. Kernel driver installed in current session from a suspicious volatile path (Temp, Downloads, Desktop, Public, PerfLogs)
-                                let is_in_volatile = crate::scanner::forensics::is_volatile_directory(&lower_path);
-                                let is_in_appdata = lower_path.contains("\\appdata\\");
-
-                                if is_in_volatile && reported_services.insert(format!("temp_driver_{}", lower_svc)) {
-                                    report.add(
-                                        ScanFinding::new(
-                                            format!("Suspicious Kernel Driver Installed from Temp/User Directory (Event ID 7045): {}", service_name),
-                                            FindingCategory::TamperingAndAntiForensics,
-                                            VerdictLevel::Detection,
-                                            format!(
-                                                "Wykryto rejestrację sterownika jądra bezpośrednio z katalogu tymczasowego/użytkownika w bieżącej sesji gry ({}). Jest to krytyczna sygnatura użycia kdmapper / Ring0 manual mappera zacierającego ślady.",
-                                                clean_path
-                                            ),
-                                        )
-                                        .with_evidence("Nazwa usługi (ServiceName)", service_name)
-                                        .with_evidence("Ścieżka sterownika (ImagePath)", clean_path)
-                                        .with_evidence("Typ usługi", service_type)
-                                        .with_evidence("Czas instalacji (TimeCreated)", time_display)
-                                        .with_evidence("Klasyfikacja", "BYOVD / Kdmapper Staging in User Directory".to_string()),
-                                    );
-                                } else if is_in_appdata && reported_services.insert(format!("appdata_driver_{}", lower_svc)) {
-                                    report.add(
-                                        ScanFinding::new(
-                                            format!("Kernel Driver Installed from AppData (Event ID 7045): {}", service_name),
-                                            FindingCategory::TamperingAndAntiForensics,
-                                            VerdictLevel::Warning,
-                                            format!(
-                                                "Wykryto instalację sterownika jądra z katalogu AppData w bieżącej sesji: {}.",
-                                                clean_path
-                                            ),
-                                        )
-                                        .with_evidence("Nazwa usługi", service_name)
-                                        .with_evidence("Ścieżka", clean_path)
-                                        .with_evidence("Czas instalacji", time_display),
-                                    );
-                                }
-                            }
-                        }
-
-                        evt_close(h_event);
+                    if unix_secs + 300 < boot_secs {
+                        // Reverse-chronological query has passed well before current boot
+                        reached_prior_session = true;
+                        break;
                     }
                 }
+            }
 
-                evt_close(h_query);
+            if !is_current_session {
+                continue;
+            }
+
+            // 1. Check for match against known vulnerable BYOVD drivers
+            let mut matched_vuln = None;
+            for info in KNOWN_VULNERABLE_DRIVERS {
+                let driver_base = info.driver_name.strip_suffix(".sys").unwrap_or(info.driver_name);
+                if lower_path.ends_with(&format!("\\{}", info.driver_name))
+                    || lower_path == info.driver_name
+                    || lower_svc == info.driver_name
+                    || lower_svc == driver_base
+                {
+                    matched_vuln = Some(*info);
+                    break;
+                }
+            }
+
+            if let Some(vuln) = matched_vuln {
+                if reported_services.insert(format!("vuln_{}", vuln.driver_name)) {
+                    let title = format!(
+                        "Vulnerable Kernel Driver Service Installed (Event ID 7045): {}",
+                        vuln.driver_name
+                    );
+                    let session_desc = "w BIEŻĄCEJ SESJI gry (Active Gaming Session)";
+
+                    report.add(
+                        ScanFinding::new(
+                            title,
+                            FindingCategory::TamperingAndAntiForensics,
+                            vuln.verdict,
+                            format!(
+                                "Wykryto rejestrację podatnego sterownika jądra (BYOVD) w Dzienniku Zdarzeń System {} (o: {}): {}. Sterownik ten mógł zostać wyładowany przed sprawdzeniem screenshare (sc stop / sc delete), jednak rejestr zdarzeń zachował trwały dowód jego instalacji. {}",
+                                session_desc, time_display, vuln.driver_name, vuln.threat_description
+                            ),
+                        )
+                        .with_evidence("Nazwa usługi (ServiceName)", service_name)
+                        .with_evidence("Ścieżka pliku sterownika (ImagePath)", clean_path)
+                        .with_evidence("Czas instalacji (TimeCreated)", time_display)
+                        .with_evidence("Status sesji", "BIEŻĄCA SESJA SYSTEMU (Active Session)".to_string())
+                        .with_evidence("Wektor ataku / Podatność", vuln.cve_or_vector.to_string())
+                        .with_evidence("Opis podatności", vuln.threat_description.to_string()),
+                    );
+                }
+            } else if lower_type.contains("driver") || lower_path.ends_with(".sys") {
+                // 2. Kernel driver installed in current session from a suspicious volatile path (Temp, Downloads, Desktop, Public, PerfLogs)
+                let is_in_volatile = crate::scanner::forensics::is_volatile_directory(&lower_path);
+                let is_in_appdata = lower_path.contains("\\appdata\\");
+
+                if is_in_volatile && reported_services.insert(format!("temp_driver_{}", lower_svc)) {
+                    report.add(
+                        ScanFinding::new(
+                            format!("Suspicious Kernel Driver Installed from Temp/User Directory (Event ID 7045): {}", service_name),
+                            FindingCategory::TamperingAndAntiForensics,
+                            VerdictLevel::Detection,
+                            format!(
+                                "Wykryto rejestrację sterownika jądra bezpośrednio z katalogu tymczasowego/użytkownika w bieżącej sesji gry ({}). Jest to krytyczna sygnatura użycia kdmapper / Ring0 manual mappera zacierającego ślady.",
+                                clean_path
+                            ),
+                        )
+                        .with_evidence("Nazwa usługi (ServiceName)", service_name)
+                        .with_evidence("Ścieżka sterownika (ImagePath)", clean_path)
+                        .with_evidence("Typ usługi", service_type)
+                        .with_evidence("Czas instalacji (TimeCreated)", time_display)
+                        .with_evidence("Klasyfikacja", "BYOVD / Kdmapper Staging in User Directory".to_string()),
+                    );
+                } else if is_in_appdata && reported_services.insert(format!("appdata_driver_{}", lower_svc)) {
+                    report.add(
+                        ScanFinding::new(
+                            format!("Kernel Driver Installed from AppData (Event ID 7045): {}", service_name),
+                            FindingCategory::TamperingAndAntiForensics,
+                            VerdictLevel::Warning,
+                            format!(
+                                "Wykryto instalację sterownika jądra z katalogu AppData w bieżącej sesji: {}.",
+                                clean_path
+                            ),
+                        )
+                        .with_evidence("Nazwa usługi", service_name)
+                        .with_evidence("Ścieżka", clean_path)
+                        .with_evidence("Czas instalacji", time_display),
+                    );
+                }
             }
         }
-
-        windows_sys::Win32::Foundation::FreeLibrary(wevtapi);
     }
 }
 
 fn check_system_time_manipulation(report: &mut ScanReport) {
-    unsafe {
-        let wevtapi = windows_sys::Win32::System::LibraryLoader::LoadLibraryA(
-            b"wevtapi.dll\0".as_ptr(),
-        );
-        if wevtapi.is_null() {
-            return;
+    let Some(api) = get_wevt_api() else {
+        return;
+    };
+
+    let Some(h_query) = api.query(
+        "System",
+        "*[System[Provider[@Name='Microsoft-Windows-Kernel-General'] and (EventID=1)]]",
+    ) else {
+        return;
+    };
+
+    let boot_secs = crate::scanner::forensics::get_boot_unix_timestamp();
+    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    const RECENT_WINDOW_SECS: u64 = 24 * 3600;
+    const MAX_TIME_EVENTS: usize = 256;
+
+    let mut inspected = 0usize;
+    let mut stop_scan = false;
+
+    while inspected < MAX_TIME_EVENTS && !stop_scan {
+        let batch = api.next_batch(&h_query, 32);
+        if batch.is_empty() {
+            break;
         }
 
-        let p_query = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            wevtapi,
-            b"EvtQuery\0".as_ptr(),
-        );
-        let p_next = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            wevtapi,
-            b"EvtNext\0".as_ptr(),
-        );
-        let p_close = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            wevtapi,
-            b"EvtClose\0".as_ptr(),
-        );
-        let p_render = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            wevtapi,
-            b"EvtRender\0".as_ptr(),
-        );
+        for h_event in batch {
+            inspected += 1;
+            let Some(xml_text) = api.render_xml(&h_event) else {
+                continue;
+            };
 
-        if let (Some(f_query), Some(f_next), Some(f_close), Some(f_render)) = (p_query, p_next, p_close, p_render) {
-            let evt_query: EvtQueryFn = std::mem::transmute(f_query);
-            let evt_next: EvtNextFn = std::mem::transmute(f_next);
-            let evt_close: EvtCloseFn = std::mem::transmute(f_close);
-            let evt_render: EvtRenderFn = std::mem::transmute(f_render);
+            let old_time = extract_xml_data_val(&xml_text, "OldTime");
+            let new_time = extract_xml_data_val(&xml_text, "NewTime");
 
-            const EVT_QUERY_CHANNEL_PATH: u32 = 0x1;
-            const EVT_QUERY_REVERSE_DIRECTION: u32 = 0x200;
-            let query_flags = EVT_QUERY_CHANNEL_PATH | EVT_QUERY_REVERSE_DIRECTION;
+            let (Some(ref old_str), Some(ref new_str)) = (old_time, new_time) else {
+                continue;
+            };
 
-            let chan_w: Vec<u16> = "System\0".encode_utf16().collect();
-            let query_w: Vec<u16> = "*[System[Provider[@Name='Microsoft-Windows-Kernel-General'] and (EventID=1)]]\0"
-                .encode_utf16()
-                .collect();
+            let (Ok(old_dt), Ok(new_dt)) = (
+                chrono::DateTime::parse_from_rfc3339(old_str),
+                chrono::DateTime::parse_from_rfc3339(new_str),
+            ) else {
+                continue;
+            };
 
-            let h_query = evt_query(
-                std::ptr::null_mut(),
-                chan_w.as_ptr(),
-                query_w.as_ptr(),
-                query_flags,
-            );
+            let event_secs = old_dt.timestamp().max(new_dt.timestamp()).max(0) as u64;
+            let in_session = event_secs >= boot_secs.saturating_sub(60);
+            let in_24h = now_secs.saturating_sub(event_secs) <= RECENT_WINDOW_SECS;
 
-            if !h_query.is_null() {
-                let mut events: [EvtHandle; 5] = [std::ptr::null_mut(); 5];
-                let mut returned = 0u32;
+            // Stop scanning once events are older than both current session and 7 days
+            if !in_session && now_secs.saturating_sub(event_secs) > 7 * 86400 {
+                stop_scan = true;
+                break;
+            }
 
-                if evt_next(h_query, 5, events.as_mut_ptr(), 500, 0, &mut returned) != 0 && returned > 0 {
-                    for i in 0..returned as usize {
-                        let h_event = events[i];
-                        let mut buf = [0u16; 2048];
-                        let mut used = 0u32;
-                        let mut prop_count = 0u32;
+            // Check if time was rolled backwards (NewTime < OldTime)
+            if new_dt < old_dt {
+                let diff = (old_dt - new_dt).num_seconds();
+                // Filter out minor NTP synchronization jitter (e.g. under 15 seconds)
+                if diff > 15 {
+                    let days = diff / 86400;
+                    let hours = (diff % 86400) / 3600;
+                    let mins = (diff % 3600) / 60;
+                    let secs = diff % 60;
+                    let diff_fmt = if days > 0 {
+                        format!("{}d {}h {}m ({} s wstecz)", days, hours, mins, diff)
+                    } else if hours > 0 {
+                        format!("{}h {}m {}s ({} s wstecz)", hours, mins, secs, diff)
+                    } else {
+                        format!("{}m {}s ({} s wstecz)", mins, secs, diff)
+                    };
 
-                        if evt_render(
-                            std::ptr::null_mut(),
-                            h_event,
-                            1, // EvtRenderEventXml
-                            (buf.len() * 2) as u32,
-                            buf.as_mut_ptr() as *mut std::ffi::c_void,
-                            &mut used,
-                            &mut prop_count,
-                        ) != 0 && used > 0 {
-                            let xml_len = (used as usize / 2).saturating_sub(1);
-                            let xml_text = String::from_utf16_lossy(&buf[..xml_len]);
-
-                            let old_time = extract_xml_data_val(&xml_text, "OldTime");
-                            let new_time = extract_xml_data_val(&xml_text, "NewTime");
-
-                            if let (Some(ref old_str), Some(ref new_str)) = (old_time, new_time) {
-                                if let (Ok(old_dt), Ok(new_dt)) = (
-                                    chrono::DateTime::parse_from_rfc3339(old_str),
-                                    chrono::DateTime::parse_from_rfc3339(new_str),
-                                ) {
-                                    // Check if time was rolled backwards (NewTime < OldTime)
-                                    if new_dt < old_dt {
-                                        let diff = (old_dt - new_dt).num_seconds();
-                                        // Filter out minor NTP synchronization jitter (e.g. under 15 seconds)
-                                        if diff > 15 {
-                                            let days = diff / 86400;
-                                            let hours = (diff % 86400) / 3600;
-                                            let mins = (diff % 3600) / 60;
-                                            let secs = diff % 60;
-                                            let diff_fmt = if days > 0 {
-                                                format!("{}d {}h {}m ({} s wstecz)", days, hours, mins, diff)
-                                            } else if hours > 0 {
-                                                format!("{}h {}m {}s ({} s wstecz)", hours, mins, secs, diff)
-                                            } else {
-                                                format!("{}m {}s ({} s wstecz)", mins, secs, diff)
-                                            };
-
-                                            report.add(
-                                                ScanFinding::new(
-                                                    "System Time Rollback Detected (Event ID 1)",
-                                                    FindingCategory::TamperingAndAntiForensics,
-                                                    VerdictLevel::Detection,
-                                                    format!(
-                                                        "Wykryto celowe cofnięcie zegara systemowego Windows o {}. Technika ta służy do zafałszowania znaczników czasu w Prefetch, USN Journal i BAM przed sprawdzeniem screenshare.",
-                                                        diff_fmt
-                                                    ),
-                                                )
-                                                .with_evidence("Nowy czas (NewTime)", new_str.clone())
-                                                .with_evidence("Poprzedni czas (OldTime)", old_str.clone())
-                                                .with_evidence("Wartość cofnięcia zegara", diff_fmt)
-                                                .with_evidence("Źródło zdarzenia", "System (Microsoft-Windows-Kernel-General)".to_string()),
-                                            );
-                                            evt_close(h_event);
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        evt_close(h_event);
+                    if in_session || in_24h {
+                        report.add(
+                            ScanFinding::new(
+                                "System Time Rollback Detected (Event ID 1)",
+                                FindingCategory::TamperingAndAntiForensics,
+                                VerdictLevel::Detection,
+                                format!(
+                                    "Wykryto celowe cofnięcie zegara systemowego Windows o {} (bieżąca sesja / ostatnie 24h). Technika ta służy do zafałszowania znaczników czasu w Prefetch, USN Journal i BAM przed sprawdzeniem screenshare.",
+                                    diff_fmt
+                                ),
+                            )
+                            .with_evidence("Nowy czas (NewTime)", new_str.clone())
+                            .with_evidence("Poprzedni czas (OldTime)", old_str.clone())
+                            .with_evidence("Wartość cofnięcia zegara", diff_fmt)
+                            .with_evidence("Źródło zdarzenia", "System (Microsoft-Windows-Kernel-General)".to_string()),
+                        );
+                    } else {
+                        report.add(
+                            ScanFinding::new(
+                                "Historical System Time Change (Event ID 1)",
+                                FindingCategory::WindowsForensics,
+                                VerdictLevel::Information,
+                                format!(
+                                    "Zarejestrowano historyczne cofnięcie zegara systemowego o {} spoza bieżącej sesji (możliwa zmiana strefy czasowej, dual-boot lub korekta BIOS).",
+                                    diff_fmt
+                                ),
+                            )
+                            .with_evidence("Nowy czas (NewTime)", new_str.clone())
+                            .with_evidence("Poprzedni czas (OldTime)", old_str.clone())
+                            .with_evidence("Wartość zmiany zegara", diff_fmt)
+                            .with_evidence("Źródło zdarzenia", "System (Microsoft-Windows-Kernel-General)".to_string()),
+                        );
                     }
+                    stop_scan = true;
+                    break;
                 }
-
-                evt_close(h_query);
             }
         }
-
-        windows_sys::Win32::Foundation::FreeLibrary(wevtapi);
     }
 }
 
@@ -651,12 +821,7 @@ pub struct VulnerableDriverInfo {
 }
 
 pub const KNOWN_VULNERABLE_DRIVERS: &[VulnerableDriverInfo] = &[
-    VulnerableDriverInfo {
-        driver_name: "gdrv.sys",
-        threat_description: "Sterownik Gigabyte z podatnością arbitralnego odczytu/zapisu pamięci jądra (CVE-2018-19320), masowo nadużywany przez cheat mappers (kdmapper / ring0 mappers)",
-        cve_or_vector: "CVE-2018-19320 (Arbitrary Ring0 RW / DSE Bypass)",
-        verdict: VerdictLevel::Detection,
-    },
+    // --- HIGH-CONFIDENCE CHEAT / BYOVD EXPLOIT DRIVERS (Detection) ---
     VulnerableDriverInfo {
         driver_name: "mhyprot2.sys",
         threat_description: "Podatny sterownik Genshin Impact nadużywany do omijania DSE, manipulacji pamięcią procesów gry i blokowania callbacków bezpieczeństwa",
@@ -667,18 +832,6 @@ pub const KNOWN_VULNERABLE_DRIVERS: &[VulnerableDriverInfo] = &[
         driver_name: "mhyprot3.sys",
         threat_description: "Podatny sterownik jądra z rodziny mhyprot nadużywany w exploitach i loaderach cheatów",
         cve_or_vector: "Kernel Ring0 Arbitrary RW",
-        verdict: VerdictLevel::Detection,
-    },
-    VulnerableDriverInfo {
-        driver_name: "rtcore64.sys",
-        threat_description: "Sterownik MSI Afterburner z podatnością na bezpośredni odczyt/zapis pamięci fizycznej i wirtualnej (CVE-2019-16098)",
-        cve_or_vector: "CVE-2019-16098 (Arbitrary Physical/Virtual Memory RW)",
-        verdict: VerdictLevel::Detection,
-    },
-    VulnerableDriverInfo {
-        driver_name: "rtcore32.sys",
-        threat_description: "Sterownik MSI Afterburner (32-bit) z podatnością na bezpośredni odczyt/zapis pamięci",
-        cve_or_vector: "CVE-2019-16098 (Arbitrary Physical/Virtual Memory RW)",
         verdict: VerdictLevel::Detection,
     },
     VulnerableDriverInfo {
@@ -700,80 +853,14 @@ pub const KNOWN_VULNERABLE_DRIVERS: &[VulnerableDriverInfo] = &[
         verdict: VerdictLevel::Detection,
     },
     VulnerableDriverInfo {
-        driver_name: "dbutil_2_3.sys",
-        threat_description: "Podatny sterownik Dell BIOS Utility (CVE-2021-21551) pozwalający na arbitralne nadpisanie pamięci jądra",
-        cve_or_vector: "CVE-2021-21551 (Arbitrary Kernel Memory Write)",
-        verdict: VerdictLevel::Detection,
-    },
-    VulnerableDriverInfo {
-        driver_name: "dbutil.sys",
-        threat_description: "Podatny sterownik Dell BIOS Update pozwalający na nadpisanie pamięci jądra",
-        cve_or_vector: "Arbitrary Kernel Memory Write",
-        verdict: VerdictLevel::Detection,
-    },
-    VulnerableDriverInfo {
-        driver_name: "echo.sys",
-        threat_description: "Sterownik jądra narzędzia Echo / screenshare / cheat loader",
-        cve_or_vector: "Kernel Driver Trace",
-        verdict: VerdictLevel::Warning,
-    },
-    VulnerableDriverInfo {
-        driver_name: "echodriver.sys",
-        threat_description: "Sterownik jądra powiązany z narzędziami screenshare / echo tool",
-        cve_or_vector: "Kernel Driver Trace",
-        verdict: VerdictLevel::Warning,
-    },
-    VulnerableDriverInfo {
         driver_name: "capcom.sys",
         threat_description: "Podatny sterownik Capcom wyłączający SMEP i umożliwiający wykonanie kodu usermode w ring0",
         cve_or_vector: "Capcom SMEP Disable Exploit",
         verdict: VerdictLevel::Detection,
     },
     VulnerableDriverInfo {
-        driver_name: "asiodrv.sys",
-        threat_description: "Podatny sterownik ASUS (CVE-2018-18537) z arbitralnym dostępem do pamięci fizycznej",
-        cve_or_vector: "CVE-2018-18537 (Physical Memory RW)",
-        verdict: VerdictLevel::Detection,
-    },
-    VulnerableDriverInfo {
-        driver_name: "asusio.sys",
-        threat_description: "Podatny sterownik ASUS IO z niekontrolowanym dostępem do portów i pamięci jądra",
-        cve_or_vector: "Kernel IO Access Exploit",
-        verdict: VerdictLevel::Detection,
-    },
-    VulnerableDriverInfo {
-        driver_name: "winring0.sys",
-        threat_description: "Sterownik WinRing0 (OpenLibSys) pozwalający na nieautoryzowany dostęp usermode do portów I/O i rejestrów MSR procesora",
-        cve_or_vector: "Arbitrary Ring0 Port/MSR Access",
-        verdict: VerdictLevel::Detection,
-    },
-    VulnerableDriverInfo {
-        driver_name: "winring0x64.sys",
-        threat_description: "Sterownik WinRing0 x64 (OpenLibSys) z arbitralnym dostępem usermode do ring0",
-        cve_or_vector: "Arbitrary Ring0 Port/MSR Access",
-        verdict: VerdictLevel::Detection,
-    },
-    VulnerableDriverInfo {
-        driver_name: "speedfan.sys",
-        threat_description: "Podatny sterownik SpeedFan (CVE-2007-5633) pozwalający na arbitralny odczyt/zapis pamięci fizycznej",
-        cve_or_vector: "CVE-2007-5633 (Arbitrary Physical Memory RW)",
-        verdict: VerdictLevel::Detection,
-    },
-    VulnerableDriverInfo {
         driver_name: "enctool.sys",
         threat_description: "Podatny sterownik Enctool pozwalający na nieautoryzowaną modyfikację pamięci fizycznej",
-        cve_or_vector: "Physical Memory RW",
-        verdict: VerdictLevel::Detection,
-    },
-    VulnerableDriverInfo {
-        driver_name: "ene.sys",
-        threat_description: "Podatny sterownik ENE Technology z arbitralnym odczytem/zapisem pamięci fizycznej",
-        cve_or_vector: "Physical Memory RW",
-        verdict: VerdictLevel::Detection,
-    },
-    VulnerableDriverInfo {
-        driver_name: "eneio.sys",
-        threat_description: "Podatny sterownik ENE IO z dostępem do pamięci jądra",
         cve_or_vector: "Physical Memory RW",
         verdict: VerdictLevel::Detection,
     },
@@ -789,6 +876,109 @@ pub const KNOWN_VULNERABLE_DRIVERS: &[VulnerableDriverInfo] = &[
         cve_or_vector: "Unsigned Driver Ring0 Loader",
         verdict: VerdictLevel::Detection,
     },
+    // --- COMMON LEGITIMATE HARDWARE / GAMING / RGB DRIVERS WITH KNOWN BYOVD SURFACE (Warning / Information) ---
+    VulnerableDriverInfo {
+        driver_name: "gdrv.sys",
+        threat_description: "Sterownik Gigabyte (App Center / RGB Fusion) z podatnością CVE-2018-19320. Występuje legalnie na płytach Gigabyte, ale bywa też nadużywany przez mappery BYOVD – wymaga weryfikacji pochodzenia.",
+        cve_or_vector: "CVE-2018-19320 (Gigabyte / Potential BYOVD)",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "rtcore64.sys",
+        threat_description: "Sterownik MSI Afterburner (CVE-2019-16098). Standardowo instalowany przez MSI Afterburner / RivaTuner, jednak bywa nadużywany w technikach BYOVD.",
+        cve_or_vector: "CVE-2019-16098 (MSI Afterburner / Potential BYOVD)",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "rtcore32.sys",
+        threat_description: "Sterownik MSI Afterburner 32-bit (CVE-2019-16098). Standardowo część MSI Afterburner, lecz ma powierzchnię ataku BYOVD.",
+        cve_or_vector: "CVE-2019-16098 (MSI Afterburner / Potential BYOVD)",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "dbutil_2_3.sys",
+        threat_description: "Sterownik Dell BIOS Utility (CVE-2021-21551). Często preinstalowany na laptopach i PC marki Dell, ale również wykorzystywany w atakach BYOVD.",
+        cve_or_vector: "CVE-2021-21551 (Dell BIOS Utility / Potential BYOVD)",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "dbutil.sys",
+        threat_description: "Sterownik Dell BIOS Update. Występuje legalnie w oprogramowaniu Dell, jednak wymaga weryfikacji przy podejrzeniu BYOVD.",
+        cve_or_vector: "Dell BIOS Update / Potential BYOVD",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "echo.sys",
+        threat_description: "Sterownik jądra narzędzia Echo / screenshare / cheat loader",
+        cve_or_vector: "Kernel Driver Trace",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "echodriver.sys",
+        threat_description: "Sterownik jądra powiązany z narzędziami screenshare / echo tool",
+        cve_or_vector: "Kernel Driver Trace",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "asiodrv.sys",
+        threat_description: "Sterownik ASUS (Armoury Crate / AI Suite, CVE-2018-18537). Występuje legalnie na sprzęcie ASUS, ale ma znaną podatność BYOVD.",
+        cve_or_vector: "CVE-2018-18537 (ASUS Utility / Potential BYOVD)",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "asusio.sys",
+        threat_description: "Sterownik ASUS IO (Armoury Crate / AI Suite). Występuje legalnie w oprogramowaniu ASUS, lecz wymaga weryfikacji pod kątem BYOVD.",
+        cve_or_vector: "ASUS IO Utility / Potential BYOVD",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "winring0.sys",
+        threat_description: "Sterownik WinRing0 (OpenRGB / FanControl / narzędzia monitorujące sprzęt). Często używany przez legalne aplikacje RGB/OC, jednak udostępnia dostęp I/O/MSR.",
+        cve_or_vector: "WinRing0 (OpenRGB / FanControl / Potential BYOVD)",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "winring0x64.sys",
+        threat_description: "Sterownik WinRing0 x64 (OpenRGB / FanControl / monitoring sprzętu). Powszechny w legalnym oprogramowaniu gamingowym/RGB, lecz posiada powierzchnię ataku BYOVD.",
+        cve_or_vector: "WinRing0 x64 (OpenRGB / FanControl / Potential BYOVD)",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "speedfan.sys",
+        threat_description: "Sterownik SpeedFan (CVE-2007-5633). Narzędzie do sterowania wentylatorami o znanej podatności dostępu do pamięci fizycznej.",
+        cve_or_vector: "CVE-2007-5633 (SpeedFan / Potential BYOVD)",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "ene.sys",
+        threat_description: "Sterownik ENE Technology (kontrolery podświetlenia RGB na płytach głównych / RAM). Powszechny w oprogramowaniu RGB (OpenRGB/ASUS/Gigabyte), ale znany z podatności BYOVD.",
+        cve_or_vector: "ENE RGB Controller / Potential BYOVD",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "eneio.sys",
+        threat_description: "Sterownik ENE IO (sterowanie podświetleniem RGB). Legalnie obecny w pakietach RGB, wymaga weryfikacji jeśli załadowany z niestandardowej lokalizacji.",
+        cve_or_vector: "ENE IO RGB Controller / Potential BYOVD",
+        verdict: VerdictLevel::Warning,
+    },
+    VulnerableDriverInfo {
+        driver_name: "atillk64.sys",
+        threat_description: "Sterownik diagnostyczny AMD/ATI (legalny komponent pakietów AMD/monitoring, znany z powierzchni BYOVD).",
+        cve_or_vector: "AMD Diagnostic Driver / Potential BYOVD",
+        verdict: VerdictLevel::Information,
+    },
+    VulnerableDriverInfo {
+        driver_name: "amdryzenmasterdriver.sys",
+        threat_description: "Sterownik AMD Ryzen Master (legalne oprogramowanie AMD OC/monitoring, posiada uprzywilejowane IOCTL).",
+        cve_or_vector: "AMD Ryzen Master Driver",
+        verdict: VerdictLevel::Information,
+    },
+    VulnerableDriverInfo {
+        driver_name: "inpoutx64.sys",
+        threat_description: "Sterownik InpOutx64 (OpenRGB / sterowanie portami sprzętowymi). Powszechny w narzędziach RGB i monitoringu, posiada bezpośredni dostęp I/O.",
+        cve_or_vector: "InpOutx64 Hardware I/O Driver",
+        verdict: VerdictLevel::Warning,
+    },
 ];
 
 type EnumDeviceDriversFn = unsafe extern "system" fn(
@@ -797,15 +987,15 @@ type EnumDeviceDriversFn = unsafe extern "system" fn(
     lpcb_needed: *mut u32,
 ) -> i32;
 
-type GetDeviceDriverBaseNameAFn = unsafe extern "system" fn(
+type GetDeviceDriverBaseNameWFn = unsafe extern "system" fn(
     image_base: *mut std::ffi::c_void,
-    lp_filename: *mut u8,
+    lp_filename: *mut u16,
     n_size: u32,
 ) -> u32;
 
-type GetDeviceDriverFileNameAFn = unsafe extern "system" fn(
+type GetDeviceDriverFileNameWFn = unsafe extern "system" fn(
     image_base: *mut std::ffi::c_void,
-    lp_filename: *mut u8,
+    lp_filename: *mut u16,
     n_size: u32,
 ) -> u32;
 
@@ -815,57 +1005,69 @@ pub fn check_loaded_kernel_drivers(report: &mut ScanReport) {
         let (mut p_enum, mut p_base, mut p_file) = if !psapi.is_null() {
             (
                 windows_sys::Win32::System::LibraryLoader::GetProcAddress(psapi, b"EnumDeviceDrivers\0".as_ptr()),
-                windows_sys::Win32::System::LibraryLoader::GetProcAddress(psapi, b"GetDeviceDriverBaseNameA\0".as_ptr()),
-                windows_sys::Win32::System::LibraryLoader::GetProcAddress(psapi, b"GetDeviceDriverFileNameA\0".as_ptr()),
+                windows_sys::Win32::System::LibraryLoader::GetProcAddress(psapi, b"GetDeviceDriverBaseNameW\0".as_ptr()),
+                windows_sys::Win32::System::LibraryLoader::GetProcAddress(psapi, b"GetDeviceDriverFileNameW\0".as_ptr()),
             )
         } else {
             (None, None, None)
         };
 
         let mut kernel32 = std::ptr::null_mut();
-        if p_enum.is_none() {
+        if p_enum.is_none() || p_base.is_none() {
             kernel32 = windows_sys::Win32::System::LibraryLoader::LoadLibraryA(b"kernel32.dll\0".as_ptr());
             if !kernel32.is_null() {
                 p_enum = windows_sys::Win32::System::LibraryLoader::GetProcAddress(kernel32, b"K32EnumDeviceDrivers\0".as_ptr());
-                p_base = windows_sys::Win32::System::LibraryLoader::GetProcAddress(kernel32, b"K32GetDeviceDriverBaseNameA\0".as_ptr());
-                p_file = windows_sys::Win32::System::LibraryLoader::GetProcAddress(kernel32, b"K32GetDeviceDriverFileNameA\0".as_ptr());
+                p_base = windows_sys::Win32::System::LibraryLoader::GetProcAddress(kernel32, b"K32GetDeviceDriverBaseNameW\0".as_ptr());
+                p_file = windows_sys::Win32::System::LibraryLoader::GetProcAddress(kernel32, b"K32GetDeviceDriverFileNameW\0".as_ptr());
             }
         }
 
         if let (Some(enum_raw), Some(base_raw)) = (p_enum, p_base) {
             let enum_drivers: EnumDeviceDriversFn = std::mem::transmute(enum_raw);
-            let get_base_name: GetDeviceDriverBaseNameAFn = std::mem::transmute(base_raw);
-            let get_file_name: Option<GetDeviceDriverFileNameAFn> = p_file.map(|f| std::mem::transmute(f));
+            let get_base_name: GetDeviceDriverBaseNameWFn = std::mem::transmute(base_raw);
+            let get_file_name: Option<GetDeviceDriverFileNameWFn> = p_file.map(|f| std::mem::transmute(f));
 
-            let mut drivers: [*mut std::ffi::c_void; 2048] = [std::ptr::null_mut(); 2048];
+            let ptr_size = std::mem::size_of::<*mut std::ffi::c_void>();
+            let mut drivers: Vec<*mut std::ffi::c_void> = vec![std::ptr::null_mut(); 1024];
             let mut cb_needed: u32 = 0;
 
-            if enum_drivers(
-                drivers.as_mut_ptr(),
-                (drivers.len() * std::mem::size_of::<*mut std::ffi::c_void>()) as u32,
-                &mut cb_needed,
-            ) != 0
-            {
-                let count = (cb_needed as usize / std::mem::size_of::<*mut std::ffi::c_void>()).min(drivers.len());
+            let mut enum_ok = false;
+            for _ in 0..3 {
+                let cb = (drivers.len() * ptr_size) as u32;
+                if enum_drivers(drivers.as_mut_ptr(), cb, &mut cb_needed) == 0 {
+                    break;
+                }
+                if (cb_needed as usize) <= drivers.len() * ptr_size {
+                    enum_ok = true;
+                    break;
+                }
+                let needed_count = (cb_needed as usize / ptr_size).saturating_add(128).min(65536);
+                drivers.resize(needed_count, std::ptr::null_mut());
+            }
+
+            if enum_ok {
+                let count = (cb_needed as usize / ptr_size).min(drivers.len());
 
                 for &driver_base in &drivers[..count] {
                     if driver_base.is_null() {
                         continue;
                     }
 
-                    let mut base_name_buf = [0u8; 260];
+                    let mut base_name_buf = [0u16; 260];
                     let name_len = get_base_name(driver_base, base_name_buf.as_mut_ptr(), base_name_buf.len() as u32);
                     if name_len > 0 {
-                        let base_name = String::from_utf8_lossy(&base_name_buf[..name_len as usize]).to_lowercase();
+                        let safe_len = (name_len as usize).min(base_name_buf.len());
+                        let base_name = String::from_utf16_lossy(&base_name_buf[..safe_len]).to_lowercase();
 
                         for info in KNOWN_VULNERABLE_DRIVERS {
                             if base_name == info.driver_name {
                                 let mut full_path = String::new();
                                 if let Some(file_fn) = get_file_name {
-                                    let mut path_buf = [0u8; 512];
+                                    let mut path_buf = [0u16; 512];
                                     let path_len = file_fn(driver_base, path_buf.as_mut_ptr(), path_buf.len() as u32);
                                     if path_len > 0 {
-                                        full_path = String::from_utf8_lossy(&path_buf[..path_len as usize]).to_string();
+                                        let safe_path_len = (path_len as usize).min(path_buf.len());
+                                        full_path = String::from_utf16_lossy(&path_buf[..safe_path_len]);
                                     }
                                 }
 
@@ -972,6 +1174,100 @@ pub fn check_system_code_integrity(report: &mut ScanReport) {
     }
 }
 
+/// Checks CurrentUser Trusted Root Certification Authorities store for custom Root CAs installed
+/// during the current boot session. Windows OS never writes standard roots to HKCU\Root;
+/// installing a custom Root CA here can be used to self-sign cheat DLLs/EXEs to spoof Authenticode.
+fn check_custom_root_ca_certificates(report: &mut ScanReport) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+
+    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\SystemCertificates\\Root\\Certificates\0"
+        .encode_utf16()
+        .collect();
+
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return;
+        }
+
+        let mut index = 0u32;
+        let mut recent_thumbprints: Vec<(String, String)> = Vec::new();
+        let mut name_buf = vec![0u16; 256];
+
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let mut last_write = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+
+            let ret = RegEnumKeyExW(
+                hkey,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut last_write,
+            );
+            if ret == 259 {
+                // ERROR_NO_MORE_ITEMS
+                break;
+            }
+            if ret == 234 {
+                // ERROR_MORE_DATA
+                name_buf.resize(name_buf.len().saturating_mul(2), 0);
+                continue;
+            }
+            if ret != 0 {
+                break;
+            }
+
+            let thumbprint = String::from_utf16_lossy(&name_buf[..(name_len as usize).min(name_buf.len())]);
+            let ft = ((last_write.dwHighDateTime as u64) << 32) | (last_write.dwLowDateTime as u64);
+            if crate::scanner::forensics::was_executed_in_current_session(ft) {
+                let ts = crate::scanner::forensics::format_filetime(ft)
+                    .unwrap_or_else(|| "Unknown".to_string());
+                recent_thumbprints.push((thumbprint, ts));
+            }
+
+            index += 1;
+            if index > 512 {
+                break;
+            }
+        }
+
+        RegCloseKey(hkey);
+
+        if !recent_thumbprints.is_empty() {
+            let sample_list = recent_thumbprints
+                .iter()
+                .take(5)
+                .map(|(tp, ts)| format!("{} ({})", tp, ts))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            report.add(
+                ScanFinding::new(
+                    "Custom Trusted Root CA Installed in Current Session",
+                    FindingCategory::TamperingAndAntiForensics,
+                    VerdictLevel::Warning,
+                    format!(
+                        "Wykryto {} niestandardowy(ch) certyfikat(ów) Root CA zainstalowanych w bieżącej sesji w magazynie użytkownika (HKCU\\...\\Root). Instalacja własnego Root CA pozwala na podpisywanie nieautoryzowanych plików DLL/EXE własnym certyfikatem (spoofing Authenticode).",
+                        recent_thumbprints.len()
+                    ),
+                )
+                .with_evidence("Store", "HKCU\\SOFTWARE\\Microsoft\\SystemCertificates\\Root\\Certificates".to_string())
+                .with_evidence("Installed Certificates", sample_list),
+            );
+        }
+    }
+}
+
 pub fn check_clear_explorer_tampering(report: &mut ScanReport) {
     check_explorer_process_restart(report);
     check_explorer_mru_and_recent_clearing(report);
@@ -1026,10 +1322,11 @@ fn check_explorer_process_restart(report: &mut ScanReport) {
                                 let explorer_uptime_secs = now_unix_secs.saturating_sub(explorer_unix_secs);
                                 let system_uptime_secs = now_unix_secs.saturating_sub(boot_unix_secs);
 
-                                // If system has been up for more than 3 minutes (180s),
-                                // and explorer.exe started more than 90s after system boot:
-                                // this indicates explorer.exe was killed and restarted (Explorer Clear)!
-                                if system_uptime_secs > 180 && explorer_unix_secs > boot_unix_secs + 90 {
+                                // If system uptime > 24h, Windows Fast Startup / hibernation commonly keeps
+                                // GetTickCount64 running across shutdowns while explorer.exe starts fresh at login.
+                                if system_uptime_secs > 86400 {
+                                    // Skip tampering warning on Fast Startup systems
+                                } else if system_uptime_secs > 180 && explorer_unix_secs > boot_unix_secs + 90 {
                                     let restart_time_str = crate::scanner::forensics::format_filetime(ft)
                                         .unwrap_or_else(|| "Nieznany".to_string());
                                     let time_since_restart_fmt = if explorer_uptime_secs < 60 {
@@ -1042,11 +1339,11 @@ fn check_explorer_process_restart(report: &mut ScanReport) {
 
                                     report.add(
                                         ScanFinding::new(
-                                            "Explorer.exe Restarted During Session (Clear Explorer Anti-Forensics)",
+                                            "Explorer.exe Started After System Boot (Possible Restart or Delayed Login)",
                                             FindingCategory::TamperingAndAntiForensics,
-                                            VerdictLevel::Detection,
+                                            VerdictLevel::Warning,
                                             format!(
-                                                "Wykryto restart procesu Windows Explorer (explorer.exe, PID: {}) zaledwie {} (o: {}), podczas gdy system Windows działa od {}. W cheatach funkcja 'Clear explorer' / self-destruct zabija i restartuje explorer.exe, aby wyczyścić pamięć podręczną, uchwyty plików i historię powłoki.",
+                                                "Proces Windows Explorer (explorer.exe, PID: {}) został uruchomiony {} (o: {}), podczas gdy system Windows działa od {}. Może to wynikać z opóźnionego logowania, awarii powłoki/sterownika GPU lub funkcji 'Clear explorer' – wymaga ręcznej weryfikacji.",
                                                 entry.th32ProcessID,
                                                 time_since_restart_fmt,
                                                 restart_time_str,
@@ -1057,7 +1354,7 @@ fn check_explorer_process_restart(report: &mut ScanReport) {
                                         .with_evidence("Czas startu explorer.exe", restart_time_str)
                                         .with_evidence("Czas działania explorer.exe", format!("{} s ({})", explorer_uptime_secs, time_since_restart_fmt))
                                         .with_evidence("Czas działania systemu (Uptime)", get_system_boot_info().uptime_formatted)
-                                        .with_evidence("Technika zacierania", "Kill & Restart explorer.exe (Clear Explorer)".to_string()),
+                                        .with_evidence("Uwaga", "Może być spowodowane opóźnionym logowaniem, resetem GPU lub restartem Explorer".to_string()),
                                     );
                                 }
                             }
@@ -1104,7 +1401,7 @@ fn get_reg_dword_hkcu(sub_key: &str, val_name: &str) -> Option<u32> {
             );
             windows_sys::Win32::System::Registry::RegCloseKey(h_key);
 
-            if res == 0 && (val_type == 4 || val_type == 3) {
+            if res == 0 && data_size == 4 && (val_type == 4 || val_type == 3) {
                 return Some(data);
             }
         }
@@ -1243,11 +1540,11 @@ fn check_explorer_mru_and_recent_clearing(report: &mut ScanReport) {
                     if is_mid_session_wipe && (num_values <= 2 || num_subkeys <= 1) {
                         report.add(
                             ScanFinding::new(
-                                "Explorer RecentDocs Cleared Mid-Session (Anti-Forensics)",
+                                "Explorer RecentDocs Low Entry Count Mid-Session",
                                 FindingCategory::TamperingAndAntiForensics,
-                                VerdictLevel::Detection,
+                                VerdictLevel::Warning,
                                 format!(
-                                    "Wykryto wyczyszczenie historii otwieranych plików Windows Explorer (RecentDocs) w trakcie trwania sesji: {}. Klucz zawiera zaledwie {} wartości i {} podkluczy (Clear Explorer).",
+                                    "Historia otwieranych plików Windows Explorer (RecentDocs) była modyfikowana w trakcie sesji ({}) i zawiera zaledwie {} wartości oraz {} podkluczy. Może to wskazywać na czyszczenie historii lub brak aktywności plikowej.",
                                     last_write_str, num_values, num_subkeys
                                 ),
                             )
@@ -1265,7 +1562,9 @@ fn check_explorer_mru_and_recent_clearing(report: &mut ScanReport) {
         }
     }
 
-    // 2. Check HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU
+    // 2. Check HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU privacy state
+    // Note: 0-1 entries in RunMRU is completely normal on clean systems whose users rarely open Win+R,
+    // so we do not emit a false-positive tampering alert for low RunMRU counts.
     let is_run_mru_disabled = is_run_mru_tracking_disabled();
     if is_run_mru_disabled {
         report.add(
@@ -1277,72 +1576,6 @@ fn check_explorer_mru_and_recent_clearing(report: &mut ScanReport) {
             )
             .with_evidence("Status śledzenia", "Wyłączone (Start_TrackProgs = 0 / NoInstrumentation)".to_string()),
         );
-    } else {
-        let run_mru_w: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU\0"
-            .encode_utf16()
-            .collect();
-
-        unsafe {
-            let mut h_key = std::ptr::null_mut();
-            if windows_sys::Win32::System::Registry::RegOpenKeyExW(
-                windows_sys::Win32::System::Registry::HKEY_CURRENT_USER,
-                run_mru_w.as_ptr(),
-                0,
-                windows_sys::Win32::System::Registry::KEY_READ,
-                &mut h_key,
-            ) == 0
-            {
-                let mut num_subkeys = 0u32;
-                let mut num_values = 0u32;
-                let mut last_write = zeroed();
-
-                if windows_sys::Win32::System::Registry::RegQueryInfoKeyW(
-                    h_key,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    &mut num_subkeys,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    &mut num_values,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    &mut last_write,
-                ) == 0
-                {
-                    let ft = ((last_write.dwHighDateTime as u64) << 32) | (last_write.dwLowDateTime as u64);
-                    let was_written_current_session = crate::scanner::forensics::was_executed_in_current_session(ft);
-                    let write_unix_secs = crate::scanner::forensics::filetime_to_unix_secs(ft).unwrap_or(0);
-                    let last_write_str = crate::scanner::forensics::format_filetime(ft).unwrap_or_else(|| "Nieznany".to_string());
-
-                    // Ignore Windows login startup window (first 3 minutes from boot) and uptime under 10 minutes
-                    let is_mid_session_wipe = boot_info.uptime_secs > 600
-                        && write_unix_secs > boot_unix_secs + 180
-                        && was_written_current_session;
-
-                    if is_mid_session_wipe && num_values <= 1 {
-                        report.add(
-                            ScanFinding::new(
-                                "Explorer RunMRU (Win+R) History Wiped Mid-Session",
-                                FindingCategory::TamperingAndAntiForensics,
-                                VerdictLevel::Detection,
-                                format!(
-                                    "Wykryto wyczyszczenie historii okna Uruchom (RunMRU / Win+R) w trakcie trwania sesji gry: {}. Klucz jest pusty lub zresetowany przy aktywnym śledzeniu.",
-                                    last_write_str
-                                ),
-                            )
-                            .with_evidence("Czas modyfikacji klucza", last_write_str)
-                            .with_evidence("Liczba wpisów RunMRU", num_values.to_string())
-                            .with_evidence("Czas działania systemu", boot_info.uptime_formatted.clone())
-                            .with_evidence("Ścieżka rejestru", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU".to_string()),
-                        );
-                    }
-                }
-
-                windows_sys::Win32::System::Registry::RegCloseKey(h_key);
-            }
-        }
     }
 
     // 3. Check %APPDATA%\Microsoft\Windows\Recent shortcut directory (only when tracking is enabled)
@@ -1359,11 +1592,11 @@ fn check_explorer_mru_and_recent_clearing(report: &mut ScanReport) {
                     if boot_info.uptime_secs > 900 && lnk_count <= 1 {
                         report.add(
                             ScanFinding::new(
-                                "Windows Recent Shortcuts Directory Purged (Anti-Forensics)",
+                                "Windows Recent Shortcuts Directory Nearly Empty",
                                 FindingCategory::TamperingAndAntiForensics,
-                                VerdictLevel::Detection,
+                                VerdictLevel::Warning,
                                 format!(
-                                    "Katalog skrótów niedawno otwieranych plików (Recent) jest nienaturalnie pusty (znaleziono zaledwie {} plików .lnk) przy czasie działania komputera {}. Świadczy to o użyciu narzędzia czyszczącego ślady (Clear Explorer / Destruct).",
+                                    "Katalog skrótów niedawno otwieranych plików (Recent) zawiera zaledwie {} plików .lnk przy czasie działania komputera {}. Może to wynikać z czyszczenia historii lub konfiguracji prywatności.",
                                     lnk_count, boot_info.uptime_formatted
                                 ),
                             )
@@ -1387,12 +1620,10 @@ fn check_explorer_mru_and_recent_clearing(report: &mut ScanReport) {
                     if boot_info.uptime_secs > 900 && ms_count == 0 {
                         report.add(
                             ScanFinding::new(
-                                "Windows JumpLists (AutomaticDestinations) Cleared",
+                                "Windows JumpLists (AutomaticDestinations) Empty",
                                 FindingCategory::TamperingAndAntiForensics,
-                                VerdictLevel::Detection,
-                                format!(
-                                    "Katalog list szybkiego dostępu (JumpLists / AutomaticDestinations) został wyczyszczony do zera (znaleziono 0 plików). Standardowo Windows przechowuje tu pliki historii pasków zadań.",
-                                ),
+                                VerdictLevel::Warning,
+                                "Katalog list szybkiego dostępu (JumpLists / AutomaticDestinations) jest pusty (0 plików). Wymaga weryfikacji pod kątem ręcznego czyszczenia lub ustawień prywatności.".to_string(),
                             )
                             .with_evidence("Ścieżka katalogu", auto_dest.to_string_lossy().to_string())
                             .with_evidence("Czas działania systemu", boot_info.uptime_formatted.clone()),
@@ -1412,7 +1643,7 @@ fn check_explorer_thumbcache_tampering(report: &mut ScanReport) {
             if let Ok(entries) = std::fs::read_dir(&explorer_dir) {
                 let mut thumb_count = 0usize;
                 let mut icon_count = 0usize;
-                let mut newest_thumb_created: Option<std::time::SystemTime> = None;
+                let mut oldest_thumb_created: Option<std::time::SystemTime> = None;
                 let mut idx_file_size: Option<u64> = None;
 
                 for entry in entries.flatten() {
@@ -1426,8 +1657,8 @@ fn check_explorer_thumbcache_tampering(report: &mut ScanReport) {
                         }
                         if let Ok(meta) = entry.metadata() {
                             if let Ok(created) = meta.created() {
-                                newest_thumb_created = match newest_thumb_created {
-                                    Some(t) => Some(t.max(created)),
+                                oldest_thumb_created = match oldest_thumb_created {
+                                    Some(t) => Some(t.min(created)),
                                     None => Some(created),
                                 };
                             }
@@ -1437,15 +1668,15 @@ fn check_explorer_thumbcache_tampering(report: &mut ScanReport) {
                     }
                 }
 
-                // 1. If uptime exceeds 15 minutes and thumbcache database was completely wiped (0 files)
+                // 1. If uptime exceeds 15 minutes and thumbcache database is empty (0 files)
                 if boot_info.uptime_secs > 900 && thumb_count == 0 {
                     report.add(
                         ScanFinding::new(
-                            "Windows Explorer Thumbcache Purged / Wiped (Anti-Forensics)",
+                            "Windows Explorer Thumbcache Empty / Missing",
                             FindingCategory::TamperingAndAntiForensics,
-                            VerdictLevel::Detection,
+                            VerdictLevel::Warning,
                             format!(
-                                "Katalog bazy miniatur Windows Explorer (thumbcache_*.db) jest całkowicie pusty (0 plików) przy czasie działania komputera {}. Świadczy to o użyciu narzędzia czyszczącego miniatury i podglądy plików graficznych/video (Clear Explorer / Destruct).",
+                                "Katalog bazy miniatur Windows Explorer (thumbcache_*.db) jest pusty (0 plików) przy czasie działania komputera {}. Może to wskazywać na wyczyszczenie miniatur (Disk Cleanup / Clear Explorer) lub wyłączone miniatury.",
                                 boot_info.uptime_formatted
                             ),
                         )
@@ -1455,24 +1686,25 @@ fn check_explorer_thumbcache_tampering(report: &mut ScanReport) {
                         .with_evidence("Czas działania systemu (Uptime)", boot_info.uptime_formatted),
                     );
                 } else if boot_info.uptime_secs > 1800 && thumb_count > 0 {
-                    // 2. If computer uptime > 30 minutes, but thumbcache files were recreated in the last 10 minutes
-                    if let Some(created) = newest_thumb_created {
-                        if let Ok(elapsed) = std::time::SystemTime::now().duration_since(created) {
+                    // 2. Check the OLDEST thumbcache creation time: only warn if ALL thumbcache files
+                    // were wiped and recreated within the last 10 minutes (not when Windows adds a new resolution bucket).
+                    if let Some(oldest_created) = oldest_thumb_created {
+                        if let Ok(elapsed) = std::time::SystemTime::now().duration_since(oldest_created) {
                             let file_age_secs = elapsed.as_secs();
                             if file_age_secs < 600 {
-                                let created_ft_str = crate::scanner::forensics::format_system_time(created);
+                                let created_ft_str = crate::scanner::forensics::format_system_time(oldest_created);
                                 report.add(
                                     ScanFinding::new(
                                         "Windows Explorer Thumbcache Database Recreated Mid-Session",
                                         FindingCategory::TamperingAndAntiForensics,
-                                        VerdictLevel::Detection,
+                                        VerdictLevel::Warning,
                                         format!(
-                                            "Baza miniatur Windows Explorer została wyczyszczona i utworzona od zera w trakcie bieżącej sesji (najnowszy plik utworzony zaledwie {} s temu: {}), podczas gdy system Windows działa od {}. Wskazuje to na reset bazy miniatur po wykonaniu 'Clear explorer'.",
+                                            "Wszystkie pliki bazy miniatur Windows Explorer zostały utworzone niedawno w trakcie bieżącej sesji (najstarszy plik utworzony {} s temu: {}), podczas gdy system Windows działa od {}. Może to wynikać z Disk Cleanup lub funkcji 'Clear explorer'.",
                                             file_age_secs, created_ft_str, boot_info.uptime_formatted
                                         ),
                                     )
-                                    .with_evidence("Czas utworzenia bazy miniatur", created_ft_str)
-                                    .with_evidence("Wiek pliku bazy", format!("{} sekund temu", file_age_secs))
+                                    .with_evidence("Czas utworzenia najstarszego pliku thumbcache", created_ft_str)
+                                    .with_evidence("Wiek bazy miniatur", format!("{} sekund temu", file_age_secs))
                                     .with_evidence("Rozmiar pliku indeksu (thumbcache_idx.db)", idx_file_size.map(|s| format!("{} bajtów", s)).unwrap_or_else(|| "N/A".to_string()))
                                     .with_evidence("Czas działania systemu", boot_info.uptime_formatted),
                                 );
@@ -1522,8 +1754,36 @@ pub fn decode_bytes_lossy_utf8_or_utf16(bytes: &[u8]) -> String {
 }
 
 pub fn read_file_lossy_utf8_or_utf16(path: &std::path::Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    const MAX_BOOT_LOG_BYTES: u64 = 4 * 1024 * 1024; // 4 MB cap
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BOOT_LOG_BYTES).read_to_end(&mut bytes).ok()?;
     Some(decode_bytes_lossy_utf8_or_utf16(&bytes))
+}
+
+fn line_matches_driver_boundary(line_lower: &str, driver_name_lower: &str) -> bool {
+    let mut search_start = 0usize;
+    while let Some(rel) = line_lower[search_start..].find(driver_name_lower) {
+        let pos = search_start + rel;
+        let end = pos + driver_name_lower.len();
+
+        let prev_ok = pos == 0
+            || matches!(
+                line_lower.as_bytes()[pos - 1],
+                b'\\' | b'/' | b' ' | b'\t' | b'"' | b'\''
+            );
+        let next_ok = end == line_lower.len()
+            || matches!(
+                line_lower.as_bytes()[end],
+                b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\''
+            );
+
+        if prev_ok && next_ok {
+            return true;
+        }
+        search_start = pos + 1;
+    }
+    false
 }
 
 pub fn scan_boot_log_content(content: &str, log_path: &std::path::Path) -> Vec<ScanFinding> {
@@ -1539,7 +1799,7 @@ pub fn scan_boot_log_content(content: &str, log_path: &std::path::Path) -> Vec<S
         let lower = trimmed.to_lowercase();
         for vuln in KNOWN_VULNERABLE_DRIVERS {
             let driver_name_lower = vuln.driver_name.to_lowercase();
-            if lower.contains(&driver_name_lower) {
+            if line_matches_driver_boundary(&lower, &driver_name_lower) {
                 if reported_drivers.insert(vuln.driver_name) {
                     findings.push(
                         ScanFinding::new(
@@ -1655,6 +1915,7 @@ mod tests {
         let dummy_path = std::path::Path::new(r"C:\Windows\ntbtlog.txt");
         let fake_log = "\
 Loaded driver \\SystemRoot\\system32\\drivers\\disk.sys\r\n\
+Loaded driver \\SystemRoot\\System32\\Drivers\\scene.sys\r\n\
 Loaded driver \\SystemRoot\\System32\\Drivers\\gdrv.sys\r\n\
 Loaded driver \\SystemRoot\\System32\\Drivers\\gdrv.sys\r\n\
 Did not load driver \\SystemRoot\\System32\\Drivers\\mhyprot2.sys\r\n\
@@ -1665,5 +1926,6 @@ Loaded driver \\SystemRoot\\System32\\Drivers\\safe.sys\r\n";
         let titles: Vec<String> = findings.iter().map(|f| f.name.clone()).collect();
         assert!(titles.iter().any(|t| t.contains("gdrv.sys")));
         assert!(titles.iter().any(|t| t.contains("mhyprot2.sys")));
+        assert!(!titles.iter().any(|t| t.contains("ene.sys")), "scene.sys must NOT match ene.sys");
     }
 }

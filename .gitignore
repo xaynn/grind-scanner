@@ -1,6 +1,7 @@
 /target
 scan_report.json
 scan_report.html
+grind_scan_report_*.html
 data.txt
 *.log
 .DS_Store

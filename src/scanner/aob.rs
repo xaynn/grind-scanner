@@ -15,6 +15,7 @@ pub struct AobPattern {
 impl AobPattern {
     /// Creates a new AOB pattern from a hex string supporting wildcards ('??' or '?')
     /// e.g. "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC 20"
+    #[allow(dead_code)]
     pub fn new(
         name: &'static str,
         hex_pattern: &str,
@@ -28,22 +29,35 @@ impl AobPattern {
             return Err("Wzorzec AOB nie może być pusty".to_string());
         }
 
-        let mut anchor: Option<(usize, u8)> = None;
+        let mut fallback_anchor: Option<(usize, u8)> = None;
+        let mut preferred_anchor: Option<(usize, u8)> = None;
 
         for (idx, part) in parts.iter().enumerate() {
             if *part == "??" || *part == "?" {
                 pattern.push(None);
             } else {
+                if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "Nieprawidłowy token hex '{}' (oczekiwano dokładnie 2 cyfr szesnastkowych lub '??')",
+                        part
+                    ));
+                }
                 let byte = u8::from_str_radix(part, 16)
                     .map_err(|e| format!("Błąd parsowania bajtu hex '{}': {}", part, e))?;
                 pattern.push(Some(byte));
-                if anchor.is_none() {
-                    anchor = Some((idx, byte));
+                if fallback_anchor.is_none() {
+                    fallback_anchor = Some((idx, byte));
+                }
+                if preferred_anchor.is_none()
+                    && !matches!(byte, 0x00 | 0x48 | 0xFF | 0x90 | 0xCC)
+                {
+                    preferred_anchor = Some((idx, byte));
                 }
             }
         }
 
-        let (anchor_offset, anchor_byte) = anchor
+        let (anchor_offset, anchor_byte) = preferred_anchor
+            .or(fallback_anchor)
             .ok_or_else(|| "Wzorzec AOB musi zawierać co najmniej jeden konkretny bajt (nie tylko ??)".to_string())?;
 
         Ok(Self {
@@ -59,7 +73,7 @@ impl AobPattern {
     /// Checks if the pattern matches a memory slice at the given offset
     #[inline(always)]
     pub fn matches_at(&self, data: &[u8], offset: usize) -> bool {
-        if offset + self.pattern.len() > data.len() {
+        if self.pattern.len() > data.len().saturating_sub(offset) {
             return false;
         }
 
@@ -76,14 +90,16 @@ impl AobPattern {
 
     /// Finds the first occurrence of the pattern in memory using memchr acceleration
     pub fn find_in(&self, data: &[u8]) -> Option<usize> {
-        if data.len() < self.pattern.len() {
+        if data.len() < self.pattern.len() || self.pattern.is_empty() {
             return None;
         }
 
+        let tail_after_anchor = self.pattern.len() - self.anchor_offset;
+        let search_end = data.len() - tail_after_anchor + 1;
         let mut search_from = self.anchor_offset;
 
-        while search_from < data.len() {
-            if let Some(pos) = memchr::memchr(self.anchor_byte, &data[search_from..]) {
+        while search_from < search_end {
+            if let Some(pos) = memchr::memchr(self.anchor_byte, &data[search_from..search_end]) {
                 let absolute_pos = search_from + pos;
                 let match_start = absolute_pos - self.anchor_offset;
 
@@ -135,36 +151,13 @@ impl AobScannerEngine {
         results
     }
 
-    /// Creates the default engine with built-in cheat signatures
+    /// Creates the default engine with built-in wildcard AOB cheat signatures.
+    /// Exact non-wildcard byte sequences (such as Doomsday $h1-$h10) are scanned
+    /// in a single SIMD pass via Aho-Corasick in `jvm.rs` to avoid redundant scanning.
     pub fn default_engine() -> Self {
-        let mut list = Vec::new();
+        let list = Vec::new();
 
-        // 1. Doomsday Hex Bytecode Signatures ($h1 - $h10)
-        let doomsday_hex_definitions = [
-            ("Doomsday Bytecode Pattern #1", "18 f9 55 95 4e e4 58 64 86 2d 32 98 21 9e 8f 25 b7 36 10 05 4f dd cf 5c 5f e8 c5 d4 c7 92 33 2d d3 67 7d b8 82 68 38 73 86 3c 1a c2 00 30 1b 80"),
-            ("Doomsday Bytecode Pattern #2", "43 00 fb 82 21 94 50 23 02 bb f1 c4 9b b8 e4 67 7f ea 03 c2 d7 4c 49 d3 41 3a c6 f9 6b 49 b9 c2 33 ba 48 c8 8c 33 30 33 1d 18 06 79 1c 3b 3e 04"),
-            ("Doomsday Bytecode Pattern #3", "39 ff 32 b7 c5 72 17 eb d6 5a 6e 6c cc 14 40 d5 51 58 6d 2b dd c2 35 af ca 67 01 91 ac f9 2a ac c0 51 3d 35 f9 77 f5 a2 ed 3f 20 93 c8 f2 eb ec"),
-            ("Doomsday Bytecode Pattern #4", "b2 0b 03 f5 1c d7 46 30 ce 0a 5f 8f 70 a1 b7 f7 9b 73 3c 25 f0 86 f6 dc 23 9f 08 b5 d5 2e 30 2f 60 a8 15 4d f5 00 09 8f 30 28 a0 9f af 82 08 26"),
-            ("Doomsday Bytecode Pattern #5", "0a 18 bc 39 e6 12 d5 8f 5c 99 9c 55 8b e6 6f 3e fb 6c 5b 4c b9 84 17 96 4f 68 f4 e8 82 66 98 d7 ce 0f e6 3b 99 a2 f5 17 e8 c4 f3 71 95 e2 06 3f"),
-            ("Doomsday Bytecode Pattern #6", "52 d4 66 0c 0d e4 a1 77 89 32 7d 4a b4 41 fd e1 3d ed 77 4a 1e 75 46 64 98 dc 59 0b 57 ba ed 5a 17 ee cb 68 28 a6 3a d1 7f 6b f5 f1 ec 4a 70 45"),
-            ("Doomsday Bytecode Pattern #7", "aa 5c f9 c9 5f 12 69 22 40 b4 58 71 8e 4d 94 92 ab 58 25 ea 2b 7e 16 cf 0a 79 2b 70 9e ae 18 4f 91 32 55 c7 7e c3 db 4d 6e a2 81 23 ca 3f b4 09"),
-            ("Doomsday Bytecode Pattern #8", "88 87 17 e5 83 59 ca ce 04 61 dc 79 ec c2 25 b1 7f db 5c a7 50 d1 bd 08 6b 19 a1 1d 60 90 e4 ea ab 58 7c 8a d6 83 72 02 f2 e2 d3 b1 4d 6d 7d 42"),
-            ("Doomsday Bytecode Pattern #9", "c5 19 a6 77 44 42 2d ed c3 bf 23 4f 0b e0 30 0c d5 5e 8b 25 3b 33 2a 3d ba cc 97 f6 11 da 2f fd f4 22 b1 2b 02 fd 71 1e 41 d6 26 cc 1b de 4a 17"),
-            ("Doomsday Bytecode Pattern #10", "c4 0f be e5 b0 b1 fc b6 ac 98 a4 a3 b1 2c d6 8f a0 27 5d 92 78 df d8 6a 0e d4 77 b2 a3 f4 94 57 36 9f 4c 80 74 26 b4 e7 98 af cb fa 14 24 65 f5"),
-        ];
-
-        for (name, hex) in doomsday_hex_definitions {
-            if let Ok(p) = AobPattern::new(
-                name,
-                hex,
-                "Detected unique bytecode sequence of injected Doomsday client.",
-                VerdictLevel::Detection,
-            ) {
-                list.push(p);
-            }
-        }
-
-        // Only unique, long signatures of specific cheats (np. Doomsday $h1 - $h10).
+        // Only unique, long wildcarded signatures of specific cheats should be added here.
         // Never add short generic ASM sequences (np. 'mov rax; jmp rax' czy 'jmp rel32 int3'),
         // as HotSpot JVM JIT compiler (C1/C2) legally generates them for Java methods.
 
@@ -215,5 +208,26 @@ mod tests {
 
         let buffer = [0xAA, 0xBB, 0xDD, 0xEE];
         assert_eq!(pattern.find_in(&buffer), None);
+    }
+
+    #[test]
+    fn test_aob_overflow_and_strict_hex() {
+        let pattern = AobPattern::new(
+            "Anchor Pref",
+            "48 00 ?? A5 FF",
+            "Test anchor",
+            VerdictLevel::Detection,
+        ).unwrap();
+        // Should prefer 0xA5 (index 3) over common bytes 0x48, 0x00, 0xFF
+        assert_eq!(pattern.anchor_offset, 3);
+        assert_eq!(pattern.anchor_byte, 0xA5);
+        // Must not overflow on usize::MAX offset
+        assert!(!pattern.matches_at(&[0x48, 0x00, 0x11, 0xA5, 0xFF], usize::MAX));
+        assert_eq!(pattern.find_in(&[0x48, 0x00, 0x11, 0xA5, 0xFF]), Some(0));
+
+        // Strict hex validation: single digit or invalid length must fail
+        assert!(AobPattern::new("Bad1", "A BB", "desc", VerdictLevel::Detection).is_err());
+        assert!(AobPattern::new("Bad2", "+A BB", "desc", VerdictLevel::Detection).is_err());
+        assert!(AobPattern::new("Bad3", "0xAA BB", "desc", VerdictLevel::Detection).is_err());
     }
 }

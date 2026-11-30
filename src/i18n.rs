@@ -2,27 +2,33 @@
 //! Automatically detects Windows UI language (pl-PL -> Polish, others -> English)
 //! and allows environment variable override via GRIND_LANG=pl/en.
 
+use std::sync::OnceLock;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Language {
     Polish,
     English,
 }
 
-impl Language {
-    /// Detects Windows system language based on GetUserDefaultUILanguage()
-    /// or environment variable GRIND_LANG / LANG.
-    pub fn current() -> Self {
-        // 1. Optional environment variable override (for testing or user preference)
-        if let Ok(val) = std::env::var("GRIND_LANG") {
-            let lower = val.to_lowercase();
-            if lower.starts_with("pl") {
-                return Language::Polish;
-            } else if lower.starts_with("en") {
-                return Language::English;
-            }
+/// Pure helper to resolve language from an explicit override value (e.g. `GRIND_LANG`)
+/// without mutating process-global environment variables.
+pub fn detect_language(env_override: Option<&str>) -> Language {
+    if let Some(val) = env_override {
+        let lower = val.trim().to_ascii_lowercase();
+        if lower.starts_with("pl") {
+            return Language::Polish;
+        } else if lower.starts_with("en") {
+            return Language::English;
         }
+    }
 
-        // 2. Native Win32 API detection (GetUserDefaultUILanguage)
+    detect_system_language()
+}
+
+fn detect_system_language() -> Language {
+    static SYSTEM_LANG: OnceLock<Language> = OnceLock::new();
+    *SYSTEM_LANG.get_or_init(|| {
+        // Native Win32 API detection (GetUserDefaultUILanguage)
         #[cfg(windows)]
         {
             unsafe {
@@ -38,7 +44,7 @@ impl Language {
                         let get_ui_lang: unsafe extern "system" fn() -> u16 =
                             std::mem::transmute(func);
                         let lang_id = get_ui_lang();
-                        // Primary language mask: 0x03FF; LANG_POLISH to 0x0015 (LCID 0x0415)
+                        // Primary language mask: 0x03FF; LANG_POLISH is 0x0015 (LCID 0x0415)
                         if (lang_id & 0x03FF) == 0x0015 {
                             return Language::Polish;
                         }
@@ -47,7 +53,7 @@ impl Language {
             }
         }
 
-        // 3. Fallback for standard POSIX/Wine environment variables
+        // Fallback for standard POSIX/Wine environment variables
         if let Ok(lang) = std::env::var("LANG") {
             if lang.to_lowercase().starts_with("pl") {
                 return Language::Polish;
@@ -60,6 +66,15 @@ impl Language {
         }
 
         Language::English
+    })
+}
+
+impl Language {
+    /// Detects Windows system language based on GetUserDefaultUILanguage()
+    /// or environment variable GRIND_LANG / LANG.
+    pub fn current() -> Self {
+        let env_override = std::env::var("GRIND_LANG").ok();
+        detect_language(env_override.as_deref())
     }
 
     #[inline]
@@ -131,14 +146,9 @@ mod tests {
 
     #[test]
     fn test_env_override() {
-        unsafe {
-            std::env::set_var("GRIND_LANG", "pl");
-            assert_eq!(Language::current(), Language::Polish);
-
-            std::env::set_var("GRIND_LANG", "en");
-            assert_eq!(Language::current(), Language::English);
-
-            std::env::remove_var("GRIND_LANG");
-        }
+        assert_eq!(detect_language(Some("pl")), Language::Polish);
+        assert_eq!(detect_language(Some("pl-PL")), Language::Polish);
+        assert_eq!(detect_language(Some("en")), Language::English);
+        assert_eq!(detect_language(Some("EN_US")), Language::English);
     }
 }

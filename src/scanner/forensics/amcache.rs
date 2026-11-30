@@ -4,31 +4,109 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// Attempts to enable SeBackupPrivilege on the current process token before reading Amcache.hve
+fn enable_backup_privilege() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LUID};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return false;
+        }
+
+        let priv_name: Vec<u16> = "SeBackupPrivilege\0".encode_utf16().collect();
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+
+        let ok = if LookupPrivilegeValueW(std::ptr::null(), priv_name.as_ptr(), &mut luid) != 0 {
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            AdjustTokenPrivileges(
+                token,
+                0,
+                &tp,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ) != 0
+                && GetLastError() == 0
+        } else {
+            false
+        };
+
+        CloseHandle(token);
+        ok
+    }
+}
+
 pub fn scan_amcache(report: &mut ScanReport) {
-    let amcache_path = r"C:\Windows\appcompat\Programs\Amcache.hve";
+    let sys_root = super::system_root();
+    let amcache_path = format!("{}\\appcompat\\Programs\\Amcache.hve", sys_root);
 
-    // Attempt to open the file with sharing flags
-    let file_result = open_amcache_file(amcache_path);
+    // Enable SeBackupPrivilege prior to opening the registry hive file
+    let _backup_priv_enabled = enable_backup_privilege();
 
-    let mut file = match file_result {
-        Ok(f) => f,
-        Err(_) => {
-            report.add(
-                ScanFinding::new(
-                    "Amcache.hve Forensics (Requires Administrator)",
-                    FindingCategory::WindowsForensics,
-                    VerdictLevel::Information,
-                    "Odczyt bazy Amcache.hve (rejestr kompatybilności aplikacji) wymaga uruchomienia skanera z uprawnieniami administratora (SeBackupPrivilege).",
-                )
-                .with_evidence("Ścieżka pliku", amcache_path.to_string()),
-            );
-            return;
+    // Attempt to open live Amcache.hve; if kernel-locked (ERROR_SHARING_VIOLATION), try Volume Shadow Copies
+    let (mut file, source_label) = match open_amcache_file(&amcache_path) {
+        Ok(f) => (f, amcache_path.clone()),
+        Err(err) => {
+            let raw_code = err.raw_os_error();
+            if raw_code == Some(ERROR_SHARING_VIOLATION) {
+                if let Some((vss_file, vss_path)) = open_amcache_from_shadow_copy(&sys_root) {
+                    (vss_file, vss_path)
+                } else {
+                    report.add(
+                        ScanFinding::new(
+                            "Amcache.hve Locked by Windows Kernel (Live Registry Hive)",
+                            FindingCategory::WindowsForensics,
+                            VerdictLevel::Information,
+                            "Plik Amcache.hve jest obecnie zablokowany na wyłączność przez jądro systemu Windows (ERROR_SHARING_VIOLATION) i nie znaleziono dostępnej kopii w tle (Volume Shadow Copy).",
+                        )
+                        .with_evidence("Ścieżka pliku", amcache_path)
+                        .with_evidence("Win32 Error", "32 (ERROR_SHARING_VIOLATION)".to_string()),
+                    );
+                    return;
+                }
+            } else {
+                report.add(
+                    ScanFinding::new(
+                        "Amcache.hve Forensics (Requires Administrator)",
+                        FindingCategory::WindowsForensics,
+                        VerdictLevel::Information,
+                        format!(
+                            "Odczyt bazy Amcache.hve (rejestr kompatybilności aplikacji) nie powiódł się ({}). Wymagane uprawnienia administratora.",
+                            err
+                        ),
+                    )
+                    .with_evidence("Ścieżka pliku", amcache_path),
+                );
+                return;
+            }
         }
     };
 
-    // Odczytujemy do 64 MB bazy Amcache
+    // Read up to 64 MB of the Amcache hive
     let mut buffer = Vec::new();
-    let mut chunk = vec![0u8; 1024 * 1024]; // 1MB bloki
+    let mut chunk = vec![0u8; 1024 * 1024]; // 1MB chunks
     let mut total_read = 0usize;
     const MAX_READ: usize = 64 * 1024 * 1024;
 
@@ -56,15 +134,20 @@ pub fn scan_amcache(report: &mut ScanReport) {
     let mut reported_paths = HashSet::new();
     let mut findings_count = 0usize;
 
-        // Scan extracted UTF-16LE and UTF-8 strings from Amcache registry cells
+    // Scan extracted UTF-16LE paths from Amcache registry cells
     let extracted_paths = extract_amcache_paths(&buffer);
 
     for path_str in extracted_paths {
         let lower = path_str.to_lowercase();
 
-            // Check if this is an .exe or .jar file
+        // Check if this is an .exe or .jar file
         let is_executable = lower.ends_with(".exe") || lower.ends_with(".jar");
         if !is_executable {
+            continue;
+        }
+
+        // Skip whitelisted executables / authentic scanner / legitimate signed installations
+        if super::is_whitelisted_executable(&lower) {
             continue;
         }
 
@@ -75,7 +158,7 @@ pub fn scan_amcache(report: &mut ScanReport) {
         };
         let lower_file_name = file_name.to_lowercase();
 
-                // 1. Check if the filename matches cheat keywords
+        // 1. Check if the filename matches cheat keywords
         let mut matched_keyword = None;
         for kw in &cheat_keywords {
             if super::is_cheat_keyword_match(&lower_file_name, kw) {
@@ -84,18 +167,15 @@ pub fn scan_amcache(report: &mut ScanReport) {
             }
         }
 
-                // 2. Check if an .jar file was executed from Temp / Downloads / Desktop
-        let is_suspicious_jar = lower.ends_with(".jar")
-            && (lower.contains(r"\appdata\local\temp\") || lower.contains(r"\downloads\") || lower.contains(r"\desktop\"));
-
-                    // Check if the file or its Prefetch trace was active in the CURRENT system session (since last PC boot)
+        // Check if the file or its Prefetch trace was active in the CURRENT system session
+        // (Do NOT rely on meta.accessed() as AV/indexing updates atime)
         let file_exists = file_path.exists();
         let mut in_current_session = false;
         let mut time_str = None;
 
         if file_exists {
             if let Ok(meta) = std::fs::metadata(file_path) {
-                for t in [meta.modified().ok(), meta.accessed().ok(), meta.created().ok()].into_iter().flatten() {
+                for t in [meta.modified().ok(), meta.created().ok()].into_iter().flatten() {
                     if super::is_system_time_in_current_session(t) {
                         in_current_session = true;
                         time_str = Some(super::format_system_time(t));
@@ -105,8 +185,8 @@ pub fn scan_amcache(report: &mut ScanReport) {
             }
         }
 
-                    // Correlate with Windows Prefetch cache
-        if !in_current_session {
+        // Correlate .exe with Windows Prefetch cache (Windows does not generate .pf files for .jar)
+        if !in_current_session && lower.ends_with(".exe") {
             if let Some((pf_ft, is_curr_sess)) = super::check_prefetch_for_executable(file_name) {
                 if is_curr_sess {
                     in_current_session = true;
@@ -115,14 +195,9 @@ pub fn scan_amcache(report: &mut ScanReport) {
             }
         }
 
-        // Ignore historical Amcache entries from before the last PC reboot
-        if !in_current_session {
-            continue;
-        }
-
-                // Check for system process masquerading (e.g. Desktop\svchost.exe) in Amcache
+        // Check for system process masquerading (e.g. Desktop\svchost.exe) in Amcache
         if let Some(fake_name) = super::is_fake_system_executable(&path_str) {
-            if reported_paths.insert(path_str.clone()) {
+            if in_current_session && reported_paths.insert(lower.clone()) {
                 report.add(
                     ScanFinding::new(
                         "Masqueraded System Process in Current Session (Amcache)",
@@ -132,63 +207,63 @@ pub fn scan_amcache(report: &mut ScanReport) {
                     )
                     .with_evidence("Ścieżka pliku (Amcache)", path_str.clone())
                     .with_evidence("Podszywanie pod proces", fake_name.to_string())
-                    .with_evidence("Czas aktywności w bieżącej sesji", time_str.clone().unwrap_or_else(|| "Bieżąca sesja".to_string())),
+                    .with_evidence("Czas aktywności w bieżącej sesji", time_str.clone().unwrap_or_else(|| "Bieżąca sesja".to_string()))
+                    .with_evidence("Baza dowodowa", source_label.clone()),
                 );
+                findings_count += 1;
             }
             continue;
         }
 
         if let Some(kw) = matched_keyword {
-            if reported_paths.insert(path_str.clone()) {
-                let status_disk = if file_exists {
-                    "Plik nadal obecny na dysku"
-                } else {
-                    "Plik USUNIĘTY z dysku po wykonaniu w bieżącej sesji (Anti-Forensics / Self-Destruct)"
-                };
+            // Flag cheat-named executables/JARs when confirmed in current session OR when deleted from disk
+            // (without requiring a nonexistent .pf file for deleted .jar / unprefetched .exe binaries!)
+            if in_current_session {
+                if reported_paths.insert(lower.clone()) {
+                    let status_disk = if file_exists {
+                        "Plik nadal obecny na dysku"
+                    } else {
+                        "Plik USUNIĘTY z dysku po wykonaniu w bieżącej sesji (Anti-Forensics / Self-Destruct)"
+                    };
 
-                let mut finding = ScanFinding::new(
-                    format!("Cheat Traced in Amcache.hve Forensics (Current Session): {}", file_name),
-                    FindingCategory::WindowsForensics,
-                    VerdictLevel::Detection,
-                    format!(
-                        "Baza kompatybilności Windows Amcache.hve zarejestrowała wykonanie narzędzia/cheata w bieżącej sesji systemu: {}. {}",
-                        path_str, status_disk
-                    ),
-                )
-                .with_evidence("Ścieżka pliku (Amcache)", path_str.clone())
-                .with_evidence("Nazwa pliku", file_name.to_string())
-                .with_evidence("Dopasowany wzorzec", kw.to_string())
-                .with_evidence("Status na dysku", status_disk.to_string())
-                .with_evidence("Sesja", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string())
-                .with_evidence("Baza dowodowa", "C:\\Windows\\appcompat\\Programs\\Amcache.hve".to_string());
+                    let mut finding = ScanFinding::new(
+                        format!("Cheat Traced in Amcache.hve Forensics (Current Session): {}", file_name),
+                        FindingCategory::WindowsForensics,
+                        VerdictLevel::Detection,
+                        format!(
+                            "Baza kompatybilności Windows Amcache.hve zarejestrowała narzędzie/cheata w bieżącej sesji systemu: {}. {}",
+                            path_str, status_disk
+                        ),
+                    )
+                    .with_evidence("Ścieżka pliku (Amcache)", path_str.clone())
+                    .with_evidence("Nazwa pliku", file_name.to_string())
+                    .with_evidence("Dopasowany wzorzec", kw.to_string())
+                    .with_evidence("Status na dysku", status_disk.to_string())
+                    .with_evidence("Sesja", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string())
+                    .with_evidence("Baza dowodowa", source_label.clone());
 
-                if let Some(ref t) = time_str {
-                    finding = finding.with_evidence("Czas aktywności", t.clone());
+                    if let Some(ref t) = time_str {
+                        finding = finding.with_evidence("Czas aktywności", t.clone());
+                    }
+
+                    report.add(finding);
+                    findings_count += 1;
                 }
-
-                report.add(finding);
-                findings_count += 1;
-            }
-        } else if is_suspicious_jar && reported_paths.insert(path_str.clone()) {
-            if !file_exists {
-                let mut finding = ScanFinding::new(
-                    format!("Deleted Loader JAR Traced in Amcache.hve (Current Session): {}", file_name),
+            } else if !file_exists && reported_paths.insert(lower.clone()) {
+                let finding = ScanFinding::new(
+                    format!("Deleted Cheat Executable/JAR Traced in Amcache.hve: {}", file_name),
                     FindingCategory::WindowsForensics,
-                    VerdictLevel::Detection,
+                    VerdictLevel::Warning,
                     format!(
-                        "Baza Amcache.hve zarejestrowała wykonanie pliku .jar w bieżącej sesji z katalogu tymczasowego/użytkownika, który został usunięty z dysku: {}.",
+                        "Baza Amcache.hve zawiera wpis dla usuniętego pliku o nazwie cheata/loadera: {}.",
                         path_str
                     ),
                 )
                 .with_evidence("Ścieżka pliku (Amcache)", path_str.clone())
                 .with_evidence("Nazwa pliku", file_name.to_string())
-                .with_evidence("Status", "Usunięty plik .jar w bieżącej sesji (Self-Destruct)".to_string())
-                .with_evidence("Sesja", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string())
-                .with_evidence("Baza dowodowa", "C:\\Windows\\appcompat\\Programs\\Amcache.hve".to_string());
-
-                if let Some(ref t) = time_str {
-                    finding = finding.with_evidence("Czas aktywności", t.clone());
-                }
+                .with_evidence("Dopasowany wzorzec", kw.to_string())
+                .with_evidence("Status na dysku", "Plik usunięty z dysku (brak na dysku)".to_string())
+                .with_evidence("Baza dowodowa", source_label.clone());
 
                 report.add(finding);
                 findings_count += 1;
@@ -199,6 +274,26 @@ pub fn scan_amcache(report: &mut ScanReport) {
             break;
         }
     }
+}
+
+/// Attempts to open Amcache.hve from the most recent readable Volume Shadow Copy (1..=8)
+fn open_amcache_from_shadow_copy(sys_root: &str) -> Option<(File, String)> {
+    let rel_sys_root = if sys_root.len() >= 3 && sys_root.as_bytes()[1] == b':' {
+        sys_root[2..].trim_start_matches('\\')
+    } else {
+        "Windows"
+    };
+
+    for idx in (1..=8).rev() {
+        let vss_path = format!(
+            r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy{}\{}\appcompat\Programs\Amcache.hve",
+            idx, rel_sys_root
+        );
+        if let Ok(file) = open_amcache_file(&vss_path) {
+            return Some((file, vss_path));
+        }
+    }
+    None
 }
 
 /// Safely opens Amcache.hve using WinAPI CreateFileW with BACKUP_SEMANTICS flags
@@ -229,58 +324,57 @@ fn open_amcache_file(path_str: &str) -> std::io::Result<File> {
     }
 }
 
-/// Extracts Windows file paths from raw bytes of the Amcache.hve registry file
+fn is_valid_amcache_path_u16(ch: u16, idx: usize) -> bool {
+    // Reject NUL, ASCII control chars, DEL, C1 controls, surrogates, and non-characters
+    if ch < 0x20 || ch == 0x7F || (0x80..=0x9F).contains(&ch) || (0xD800..=0xDFFF).contains(&ch) || ch >= 0xFFFE {
+        return false;
+    }
+    // Reject illegal Windows path characters (colon allowed only at index 1, e.g. "C:\")
+    if matches!(ch, 0x3C | 0x3E | 0x22 | 0x7C | 0x3F | 0x2A) {
+        // < > " | ? *
+        return false;
+    }
+    if ch == b':' as u16 && idx != 1 {
+        return false;
+    }
+    true
+}
+
+/// Extracts Windows file paths (including non-ASCII Unicode paths) from raw bytes of Amcache.hve
 pub fn extract_amcache_paths(buffer: &[u8]) -> Vec<String> {
     let mut results = Vec::new();
     let mut seen = HashSet::new();
 
-    // 1. Extract UTF-16LE strings starting with a drive letter (e.g. C:\)
     let len = buffer.len();
-    let mut i = 0;
-    while i + 8 < len {
-        // Check if this is "C:\" in UTF-16LE: [b'C', 0, b':', 0, b'\\', 0]
-        let b0 = buffer[i];
-        let b1 = buffer[i + 1];
-        let b2 = buffer[i + 2];
-        let b3 = buffer[i + 3];
-        let b4 = buffer[i + 4];
-        let b5 = buffer[i + 5];
+    for pos in memchr::memmem::find_iter(buffer, &[b':', 0, b'\\', 0]) {
+        if pos < 2 {
+            continue;
+        }
+        let start = pos - 2;
+        if !buffer[start].is_ascii_alphabetic() || buffer[start + 1] != 0 {
+            continue;
+        }
 
-        let is_drive_start = b0.is_ascii_alphabetic()
-            && b1 == 0
-            && b2 == b':'
-            && b3 == 0
-            && b4 == b'\\'
-            && b5 == 0;
-
-        if is_drive_start {
-        // Read UTF-16LE string until null terminator or non-printable character
-            let mut u16_chars = Vec::new();
-            let mut j = i;
-            while j + 1 < len {
-                let lo = buffer[j];
-                let hi = buffer[j + 1];
-                let ch = (hi as u16) << 8 | (lo as u16);
-                if ch == 0 || ch < 0x20 || ch > 0x7E {
-                    break;
-                }
-                u16_chars.push(ch);
-                j += 2;
-                if u16_chars.len() >= 260 {
-                    break;
-                }
+        let mut u16_chars = Vec::new();
+        let mut j = start;
+        while j + 1 < len {
+            let ch = u16::from_le_bytes([buffer[j], buffer[j + 1]]);
+            if !is_valid_amcache_path_u16(ch, u16_chars.len()) {
+                break;
             }
-
-            if u16_chars.len() >= 6 {
-                let path = String::from_utf16_lossy(&u16_chars);
-                let lower = path.to_lowercase();
-                if (lower.ends_with(".exe") || lower.ends_with(".jar")) && seen.insert(path.clone()) {
-                    results.push(path);
-                }
+            u16_chars.push(ch);
+            j += 2;
+            if u16_chars.len() >= 260 {
+                break;
             }
-            i = j;
-        } else {
-            i += 2;
+        }
+
+        if u16_chars.len() >= 6 {
+            let path = String::from_utf16_lossy(&u16_chars);
+            let lower = path.to_lowercase();
+            if (lower.ends_with(".exe") || lower.ends_with(".jar")) && seen.insert(lower) {
+                results.push(path);
+            }
         }
     }
 
@@ -293,7 +387,7 @@ mod tests {
 
     #[test]
     fn test_extract_amcache_paths_utf16() {
-        let sample = "C:\\Users\\dzony\\Downloads\\vape_v4.exe\0";
+        let sample = "C:\\Users\\User\\Downloads\\vape_v4.exe\0";
         let u16_bytes: Vec<u8> = sample.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
 
         let mut buf = vec![0u8; 16];
@@ -302,6 +396,20 @@ mod tests {
 
         let paths = extract_amcache_paths(&buf);
         assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0], "C:\\Users\\dzony\\Downloads\\vape_v4.exe");
+        assert_eq!(paths[0], "C:\\Users\\User\\Downloads\\vape_v4.exe");
+    }
+
+    #[test]
+    fn test_extract_amcache_paths_unicode_polish() {
+        let sample = "C:\\Users\\Łukasz\\Pobrane\\kura_loader.jar\0";
+        let u16_bytes: Vec<u8> = sample.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+
+        let mut buf = vec![0u8; 17]; // odd offset + Polish Unicode characters
+        buf.extend_from_slice(&u16_bytes);
+        buf.extend_from_slice(&[0u8; 16]);
+
+        let paths = extract_amcache_paths(&buf);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0], "C:\\Users\\Łukasz\\Pobrane\\kura_loader.jar");
     }
 }

@@ -17,7 +17,7 @@ GrindScanner automates the manual screenshare process used by Minecraft server s
 
 1. Suspect shares their screen (via Discord stream or AnyDesk), launches Minecraft, and runs `grind_scanner.exe` as Administrator in front of staff.
 2. GrindScanner inspects active JVM heap memory, unbacked executable regions, external process handles, and Windows forensic records (USN Journal, Prefetch, BAM, ShimCache, Amcache, JumpLists) in under 5 seconds.
-3. Staff observes the live verdict on screen; the scanner outputs an interactive HTML report (`scan_report.html`) and copies a formatted summary to the clipboard for audit records.
+3. Staff observes the live verdict on screen; the scanner outputs an interactive HTML report (`grind_scan_report_YYYYMMDD_HHMMSS.html`) and copies a formatted summary to the clipboard for audit records.
 4. Custom cheat signatures or YARA rules can be dropped into the `rules/` directory without recompiling.
 
 ---
@@ -42,7 +42,7 @@ No anticheat or scanner guarantees 100% detection. GrindScanner is designed as a
 
 ### Client-Side Execution Reality
 
-Because GrindScanner runs locally in user-space on the player's operating system, an advanced user with local Administrator or kernel privileges can theoretically inspect or manipulate local process memory. While GrindScanner incorporates defensive measures (anti-debug traps, thread hiding via `NtSetInformationThread`, PEB integrity checks, and SEH handlers), any tool claiming to be mathematically uncrackable on client-controlled hardware is misleading.
+Because GrindScanner runs locally in user-space on the player's operating system, an advanced user with local Administrator or kernel privileges can theoretically inspect or manipulate local process memory. While GrindScanner incorporates defensive measures (anti-debug checks, thread hiding via `NtSetInformationThread`, PEB integrity checks, debugger attach neutralization, and `ProcessSignaturePolicy`), any tool claiming to be mathematically uncrackable on client-controlled hardware is misleading.
 
 ### Zero Telemetry & 100% Local Processing
 
@@ -201,13 +201,14 @@ Run `grind_scanner.exe` as Administrator:
 
 ### CLI Mode (Headless)
 
-Run with `--cli` for terminal-only execution:
+Run with `--cli` for terminal-only execution, or `--headless` to exit immediately without waiting for `[ENTER]`:
 
 ```powershell
 .\grind_scanner.exe --cli
+.\grind_scanner.exe --headless
 ```
 
-Saves `scan_report.html` and `scan_report.json` to the current directory and prints findings to stdout.
+Saves an OPSEC-sanitized `scan_report.json` and an interactive HTML report (`grind_scan_report_YYYYMMDD_HHMMSS.html`) to the current directory and prints findings to stdout.
 
 ---
 
@@ -216,30 +217,27 @@ Saves `scan_report.html` and `scan_report.json` to the current directory and pri
 ```
 grind-scanner/
 ├── src/
-│   ├── gui/                   # egui GUI implementation and rendering
-│   ├── i18n/                  # Language detection and localization (EN / PL)
-│   ├── report/                # Data structures and verdict logic
-│   ├── report_export/         # HTML report generator and Discord summary exporter
+│   ├── gui/
+│   │   └── mod.rs             # egui GUI implementation and rendering
+│   ├── i18n.rs                # Language detection and localization (EN / PL)
+│   ├── report.rs              # Data structures, OPSEC sanitization, and verdict logic
+│   ├── report_export.rs       # HTML report generator and Discord summary exporter
 │   ├── scanner/
 │   │   ├── aob.rs             # Array of Bytes (AOB) wildcard engine
 │   │   ├── custom_rules.rs    # Custom rule loader (.txt, .json, .yar)
-│   │   ├── embedded_rules.rs  # Encrypted built-in rules
+│   │   ├── embedded_rules.rs  # Obfuscated built-in YARA rules
 │   │   ├── jvm.rs             # JVM runtime, memory inspection, cheat signatures
-│   │   ├── network.rs         # DNS cache and hosts file audit
-│   │   ├── self_defense.rs    # Hook and detour checks
+│   │   ├── network.rs         # Active TCP connections, DNS cache, and hosts file audit
+│   │   ├── self_defense.rs    # Hook and timing integrity checks
 │   │   ├── tampering.rs       # Service integrity, Event Log wipes, BYOVD drivers
 │   │   ├── yara_engine.rs     # YARA-X scanning pipeline
 │   │   └── forensics/         # Windows forensics (USN, Prefetch, BAM, Amcache, etc.)
 │   ├── security/              # Anti-analysis, thread hiding, debugger neutralization
 │   └── main.rs                # Entry point and CLI/GUI dispatcher
-├── rules/                     # Custom detection rules directory
-│   ├── echo_client.txt.example
-│   ├── echo_client.json.example
-│   ├── echo_client.yar.example
-│   ├── README.txt
-│   └── readme_en.txt
 └── Cargo.toml                 # Package manifest
 ```
+
+*(At runtime, GrindScanner automatically creates a `rules/` directory next to the executable with `.example` rule templates.)*
 
 ---
 

@@ -1,58 +1,172 @@
-use crate::report::{ScanReport, VerdictLevel};
+use crate::report::{FindingCategory, ScanReport, VerdictLevel};
 use sha2::{Digest, Sha256};
-use std::fs::File;
 use std::io::Write;
 
 pub fn is_sensitive_opsec_evidence(key: &str) -> bool {
     let lower = key.to_lowercase();
     lower.contains("matched keyword")
+        || lower.contains("matched rule")
+        || lower.contains("matched signature")
         || lower.contains("sygnatura")
+        || lower.contains("signature")
         || lower.contains("wzorzec")
-        || lower.contains("nazwa reguły")
         || lower.contains("pattern")
+        || lower.contains("nazwa reguły")
+        || lower.contains("rule name")
+        || lower.contains("yara")
         || lower.contains("wykryte klasy")
+        || lower.contains("detected classes")
         || lower.contains("wykryte sygnatury")
+        || lower.contains("detected signatures")
 }
 
+/// Strips all parenthesized OPSEC pattern/signature markers from descriptions,
+/// properly handling nested/balanced parentheses such as JVM descriptors `(Ljava/lang/String;)V`.
 pub fn sanitize_opsec_description(desc: &str) -> String {
-    if let Some(idx) = desc.find("(Wzorzec:") {
-        if let Some(end) = desc[idx..].find(')') {
-            let before = desc[..idx].trim_end();
-            let after = desc[idx + end + 1..].trim_start();
-            if after.is_empty() {
-                return before.to_string();
-            } else {
-                return format!("{} {}", before, after);
+    const MARKERS: &[&[u8]] = &[
+        b"(wzorzec:",
+        b"(pattern:",
+        b"(signature:",
+        b"(rule:",
+    ];
+
+    let mut current = desc.to_string();
+
+    loop {
+        let bytes = current.as_bytes();
+        let mut earliest: Option<usize> = None;
+
+        for marker in MARKERS {
+            if bytes.len() < marker.len() {
+                continue;
+            }
+            for i in 0..=bytes.len() - marker.len() {
+                if bytes[i..i + marker.len()].eq_ignore_ascii_case(marker) {
+                    earliest = Some(match earliest {
+                        Some(prev) => prev.min(i),
+                        None => i,
+                    });
+                    break;
+                }
             }
         }
+
+        let Some(start_idx) = earliest else {
+            break;
+        };
+
+        // Walk balanced parentheses starting from start_idx
+        let mut depth = 0usize;
+        let mut end_idx = current.len();
+        for (rel_idx, ch) in current[start_idx..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end_idx = start_idx + rel_idx + ch.len_utf8();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let before = current[..start_idx].trim_end();
+        let after = current[end_idx..].trim_start();
+        current = if before.is_empty() {
+            after.to_string()
+        } else if after.is_empty() {
+            before.to_string()
+        } else {
+            format!("{} {}", before, after)
+        };
     }
-    desc.to_string()
+
+    current
 }
 
+fn update_len_prefixed(hasher: &mut Sha256, data: &[u8]) {
+    hasher.update((data.len() as u64).to_le_bytes());
+    hasher.update(data);
+}
+
+#[allow(dead_code)]
 pub fn calculate_report_seal_hash(report: &ScanReport) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(report.timestamp.as_bytes());
-    hasher.update(report.scanner_name.as_bytes());
-    hasher.update(report.scanner_version.as_bytes());
-    hasher.update(&[report.is_admin as u8]);
-    if let Some(ref target) = report.target_process {
-        hasher.update(target.as_bytes());
+    update_len_prefixed(&mut hasher, report.timestamp.as_bytes());
+    update_len_prefixed(&mut hasher, report.scanner_name.as_bytes());
+    update_len_prefixed(&mut hasher, report.scanner_version.as_bytes());
+    hasher.update([report.is_admin as u8]);
+    match &report.target_process {
+        Some(target) => {
+            hasher.update([1u8]);
+            update_len_prefixed(&mut hasher, target.as_bytes());
+        }
+        None => {
+            hasher.update([0u8]);
+        }
     }
+    hasher.update((report.findings.len() as u64).to_le_bytes());
     for finding in &report.findings {
-        hasher.update(finding.name.as_bytes());
-        hasher.update(finding.level.to_string().as_bytes());
-        hasher.update(finding.category.to_string().as_bytes());
+        update_len_prefixed(&mut hasher, finding.name.as_bytes());
+        update_len_prefixed(&mut hasher, finding.level.to_string().as_bytes());
+        update_len_prefixed(&mut hasher, finding.category.to_string().as_bytes());
         let clean_desc = sanitize_opsec_description(&finding.description);
-        hasher.update(clean_desc.as_bytes());
-        for (k, v) in &finding.evidence {
-            if !is_sensitive_opsec_evidence(k) {
-                hasher.update(k.as_bytes());
-                hasher.update(v.as_bytes());
-            }
+        update_len_prefixed(&mut hasher, clean_desc.as_bytes());
+
+        // BTreeMap guarantees deterministic key ordering
+        let visible_evidence: Vec<(&String, &String)> = finding
+            .evidence
+            .iter()
+            .filter(|(k, _)| !is_sensitive_opsec_evidence(k))
+            .collect();
+        hasher.update((visible_evidence.len() as u64).to_le_bytes());
+        for (k, v) in visible_evidence {
+            update_len_prefixed(&mut hasher, k.as_bytes());
+            update_len_prefixed(&mut hasher, v.as_bytes());
         }
     }
     let hash_bytes = hasher.finalize();
     hash_bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Escapes inline Markdown text for Discord to prevent markdown/blockquote/mention injection.
+fn escape_discord_inline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '@' => {
+                out.push('@');
+                out.push('\u{200B}');
+            }
+            '`' => out.push('\''),
+            '*' | '_' | '~' | '|' | '>' | '[' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Escapes text embedded inside a Discord inline code span (`` `...` ``).
+fn escape_discord_code(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '@' => {
+                out.push('@');
+                out.push('\u{200B}');
+            }
+            '`' => out.push('\''),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Generates a formatted Markdown report summary tailored directly
@@ -93,8 +207,8 @@ pub fn generate_discord_report_with_lang(
     };
 
     let target_str = match (&report.target_process, report.target_pid) {
-        (Some(proc), Some(pid)) => format!("`{}` (PID: {})", proc, pid),
-        (Some(proc), None) => format!("`{}`", proc),
+        (Some(proc), Some(pid)) => format!("`{}` (PID: {})", escape_discord_code(proc), pid),
+        (Some(proc), None) => format!("`{}`", escape_discord_code(proc)),
         _ => {
             if lang.is_polish() {
                 "`Brak aktywnego procesu gry (Skan śledczy powłoki/dysku)`".to_string()
@@ -119,7 +233,7 @@ pub fn generate_discord_report_with_lang(
         out.push_str("## 🛡️ **GRIND SCANNER — RAPORT ZE SCREENSHARE**\n");
         out.push_str(&format!("> **Werdykt końcowy:** {} {}\n", verdict_emoji, verdict_text));
         out.push_str(&format!("> **Cel:** {} | **Czas skanu:** `{:.1}s`\n", target_str, duration_secs));
-        out.push_str(&format!("> **Czas działania PC (Uptime):** `{}` (Włączony: `{}`)\n", boot_info.uptime_formatted, boot_time_str));
+        out.push_str(&format!("> **Czas działania PC (Uptime):** `{}` (Włączony: `{}`)\n", escape_discord_code(&boot_info.uptime_formatted), boot_time_str));
         out.push_str(&format!("> **Uprawnienia skanera:** `{}`\n\n", admin_priv_str));
 
         out.push_str("### 📊 **Podsumowanie wyników:**\n");
@@ -130,7 +244,7 @@ pub fn generate_discord_report_with_lang(
         out.push_str("## 🛡️ **GRIND SCANNER — SCREENSHARE REPORT**\n");
         out.push_str(&format!("> **Final Verdict:** {} {}\n", verdict_emoji, verdict_text));
         out.push_str(&format!("> **Target:** {} | **Scan Duration:** `{:.1}s`\n", target_str, duration_secs));
-        out.push_str(&format!("> **PC Uptime:** `{}` (Booted: `{}`)\n", boot_info.uptime_formatted, boot_time_str));
+        out.push_str(&format!("> **PC Uptime:** `{}` (Booted: `{}`)\n", escape_discord_code(&boot_info.uptime_formatted), boot_time_str));
         out.push_str(&format!("> **Scanner Privileges:** `{}`\n\n", admin_priv_str));
 
         out.push_str("### 📊 **Results Summary:**\n");
@@ -147,14 +261,16 @@ pub fn generate_discord_report_with_lang(
         }
         let det_list: Vec<_> = report.findings.iter().filter(|f| f.level == VerdictLevel::Detection).collect();
         for (i, f) in det_list.iter().take(7).enumerate() {
-            let clean_desc = sanitize_opsec_description(&f.description);
-            out.push_str(&format!("{}. **{}** *[{}]*\n", i + 1, f.name, f.category));
+            let clean_desc = escape_discord_inline(&sanitize_opsec_description(&f.description));
+            let safe_name = escape_discord_inline(&f.name);
+            let safe_cat = escape_discord_inline(&f.category.to_string());
+            out.push_str(&format!("{}. **{}** *[{}]*\n", i + 1, safe_name, safe_cat));
             out.push_str(&format!("   > {}\n", clean_desc));
 
             let mut key_ev = Vec::new();
             for (k, v) in &f.evidence {
                 if !is_sensitive_opsec_evidence(k) && key_ev.len() < 3 {
-                    key_ev.push(format!("`{}: {}`", k, v));
+                    key_ev.push(format!("`{}: {}`", escape_discord_code(k), escape_discord_code(v)));
                 }
             }
             if !key_ev.is_empty() {
@@ -179,8 +295,10 @@ pub fn generate_discord_report_with_lang(
         }
         let warn_list: Vec<_> = report.findings.iter().filter(|f| f.level == VerdictLevel::Warning).collect();
         for (i, f) in warn_list.iter().take(4).enumerate() {
-            let clean_desc = sanitize_opsec_description(&f.description);
-            out.push_str(&format!("{}. **{}** *[{}]*\n", i + 1, f.name, f.category));
+            let clean_desc = escape_discord_inline(&sanitize_opsec_description(&f.description));
+            let safe_name = escape_discord_inline(&f.name);
+            let safe_cat = escape_discord_inline(&f.category.to_string());
+            out.push_str(&format!("{}. **{}** *[{}]*\n", i + 1, safe_name, safe_cat));
             out.push_str(&format!("   > {}\n", clean_desc));
         }
         if warn_list.len() > 4 {
@@ -374,6 +492,15 @@ pub fn generate_html_report_with_lang(
     let warnings = report.warnings_count();
     let infos = report.info_count();
 
+    let mc_was_running = report.target_process.is_some();
+    let has_mc_mem_warning = report.findings.iter().any(|f| {
+        f.level == VerdictLevel::Warning
+            && matches!(
+                f.category,
+                FindingCategory::MinecraftRuntime | FindingCategory::MemoryInspection
+            )
+    });
+
     let (verdict_title, verdict_class, verdict_desc) = if detections > 0 {
         if lang.is_polish() {
             (
@@ -389,31 +516,59 @@ pub fn generate_html_report_with_lang(
             )
         }
     } else if warnings > 0 {
+        let desc = if !mc_was_running {
+            if lang.is_polish() {
+                format!("Minecraft nie był uruchomiony w trakcie skanu (pamięć gry nie została zeskanowana), ale zidentyfikowano {} podejrzanych śladów w systemie lub sieci.", warnings)
+            } else {
+                format!("Minecraft was not running during the scan (game memory was not inspected), and {} suspicious traces were identified in system or network artifacts.", warnings)
+            }
+        } else if has_mc_mem_warning {
+            if lang.is_polish() {
+                format!("Zidentyfikowano {} podejrzanych ostrzeżeń (w tym w obszarze procesu/pamięci Minecrafta lub artefaktów systemowych) wymagających weryfikacji manualnej.", warnings)
+            } else {
+                format!("Identified {} suspicious warnings (including Minecraft runtime/memory or system artifacts) requiring manual verification.", warnings)
+            }
+        } else if lang.is_polish() {
+            format!("Pamięć procesu gry nie wykazała anomalii, ale zidentyfikowano {} podejrzanych śladów w systemie lub sieci.", warnings)
+        } else {
+            format!("Game process memory showed no anomalies, but {} suspicious traces were identified in system or network artifacts.", warnings)
+        };
         if lang.is_polish() {
             (
                 "WYKRYTO PODEJRZANE ARTEFAKTY ŚLEDCZE (WARNINGS)",
                 "verdict-warning",
-                format!("Pamięć gry jest czysta, ale zidentyfikowano {} podejrzanych śladów w systemie lub sieci.", warnings),
+                desc,
             )
         } else {
             (
                 "SUSPICIOUS FORENSIC ARTIFACTS DETECTED (WARNINGS)",
                 "verdict-warning",
-                format!("Game memory is clean, but {} suspicious traces were identified in system or network.", warnings),
+                desc,
             )
         }
     } else {
+        let desc = if !mc_was_running {
+            if lang.is_polish() {
+                "Minecraft nie był uruchomiony w trakcie skanu (przeanalizowano wyłącznie artefakty systemu Windows i dysku) — nie wykryto żadnych anomalii ani śladów cheatów.".to_string()
+            } else {
+                "Minecraft was not running at scan time (only Windows forensic and disk artifacts were inspected) — no anomalies or cheat traces were detected.".to_string()
+            }
+        } else if lang.is_polish() {
+            "W procesie gry ani w artefaktach systemu Windows nie wykryto żadnych anomalii ani cheatów.".to_string()
+        } else {
+            "No anomalies or cheats were detected in the game process or Windows forensic artifacts.".to_string()
+        };
         if lang.is_polish() {
             (
                 "CZYSTO - BRAK WYKRYTYCH ŚLADÓW CHEATÓW (CLEAN)",
                 "verdict-clean",
-                "W procesie gry ani w artefaktach systemu Windows nie wykryto żadnych anomalii ani cheatów.".to_string(),
+                desc,
             )
         } else {
             (
                 "CLEAN - NO CHEAT ARTIFACTS FOUND (CLEAN)",
                 "verdict-clean",
-                "No anomalies or cheats were detected in the game process or Windows forensic artifacts.".to_string(),
+                desc,
             )
         }
     };
@@ -447,6 +602,14 @@ pub fn generate_html_report_with_lang(
         "Czas",
         "Timestamp",
     ];
+
+    let fallback_scan_sort_key = chrono::DateTime::parse_from_rfc3339(&report.timestamp)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|_| chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
 
     let mut timeline_entries: Vec<TimelineEntry> = Vec::new();
     let mut findings_html = String::new();
@@ -528,7 +691,6 @@ pub fn generate_html_report_with_lang(
             let (sort_key, time_display, time_relative) = match found_time {
                 Some((date_str, rel_str)) => (date_str.clone(), date_str, rel_str),
                 None => {
-                    let scan_time_clean = report.timestamp[..19.min(report.timestamp.len())].replace('T', " ");
                     let fallback_disp = if lang.is_polish() {
                         "W trakcie skanowania".to_string()
                     } else {
@@ -539,7 +701,7 @@ pub fn generate_html_report_with_lang(
                     } else {
                         "Active RAM / System state".to_string()
                     };
-                    (scan_time_clean, fallback_disp, fallback_rel)
+                    (fallback_scan_sort_key.clone(), fallback_disp, fallback_rel)
                 }
             };
 
@@ -658,7 +820,12 @@ pub fn generate_html_report_with_lang(
     let meta_proc_key = if lang.is_polish() { "Proces Minecrafta:" } else { "Minecraft Process:" };
     let meta_uptime_key = if lang.is_polish() { "Czas pracy systemu (Uptime):" } else { "System Uptime:" };
     let meta_yara_key = if lang.is_polish() { "Liczba reguł YARA:" } else { "YARA Rule Sets:" };
-    let meta_yara_val = if lang.is_polish() { "11 szyfrowanych zestawów (+ reguły własne)" } else { "11 encrypted rule sets (+ custom rules)" };
+    let embedded_rules_count = crate::scanner::embedded_rules::EMBEDDED_RULES.len();
+    let meta_yara_val = if lang.is_polish() {
+        format!("{} zaciemnionych zestawów wbudowanych (+ reguły własne)", embedded_rules_count)
+    } else {
+        format!("{} obfuscated embedded rule sets (+ custom rules)", embedded_rules_count)
+    };
 
     let findings_count = report.findings.len();
     let tab_cards_label = if lang.is_polish() {
@@ -717,9 +884,9 @@ pub fn generate_html_report_with_lang(
     };
 
     let footer_text = if lang.is_polish() {
-        r#"Raport wygenerowany automatycznie przez Grind Scanner • Zgodny ze standardami screenshare Minecraft • Pomoc: <a href="https://dc.xgrind.pl" target="_blank" style="color: var(--cyan); text-decoration: none; font-weight: 600;">dc.xgrind.pl</a>"#
+        r#"Raport wygenerowany automatycznie przez Grind Scanner • Zgodny ze standardami screenshare Minecraft • Pomoc: <a href="https://dc.xgrind.pl" target="_blank" rel="noopener noreferrer" style="color: var(--cyan); text-decoration: none; font-weight: 600;">dc.xgrind.pl</a>"#
     } else {
-        r#"Report automatically generated by Grind Scanner • Compliant with Minecraft screenshare standards • Support: <a href="https://dc.xgrind.pl" target="_blank" style="color: var(--cyan); text-decoration: none; font-weight: 600;">dc.xgrind.pl</a>"#
+        r#"Report automatically generated by Grind Scanner • Compliant with Minecraft screenshare standards • Support: <a href="https://dc.xgrind.pl" target="_blank" rel="noopener noreferrer" style="color: var(--cyan); text-decoration: none; font-weight: 600;">dc.xgrind.pl</a>"#
     };
 
     let js_copy_verdict = if lang.is_polish() { "Werdykt:" } else { "Verdict:" };
@@ -1449,32 +1616,41 @@ pub fn generate_html_report_with_lang(
             const warnCount = warnEl ? warnEl.textContent.trim() : '0';
 
             const items = [];
-            document.querySelectorAll('.timeline-item.badge-danger, .finding-card.badge-danger').forEach(el => {{
+            const seenTitles = new Set();
+            let dangerEls = document.querySelectorAll('.timeline-item.badge-danger');
+            if (dangerEls.length === 0) {{
+                dangerEls = document.querySelectorAll('.finding-card.badge-danger');
+            }}
+            dangerEls.forEach(el => {{
                 if (items.length < 6) {{
                     const titleEl = el.querySelector('.timeline-title, .finding-title');
                     const timeEl = el.querySelector('.timeline-time');
                     if (titleEl) {{
                         const title = titleEl.textContent.trim();
-                        const timeStr = timeEl ? ` [${{timeEl.textContent.trim()}}]` : '';
-                        const line = `• 🚨 ${{title}}${{timeStr}}`;
-                        if (!items.includes(line)) {{
-                            items.push(line);
+                        if (!seenTitles.has(title)) {{
+                            seenTitles.add(title);
+                            const timeStr = timeEl ? ` [${{timeEl.textContent.trim()}}]` : '';
+                            items.push(`• 🚨 ${{title}}${{timeStr}}`);
                         }}
                     }}
                 }}
             }});
 
             if (items.length === 0) {{
-                document.querySelectorAll('.timeline-item.badge-warning, .finding-card.badge-warning').forEach(el => {{
+                let warnEls = document.querySelectorAll('.timeline-item.badge-warning');
+                if (warnEls.length === 0) {{
+                    warnEls = document.querySelectorAll('.finding-card.badge-warning');
+                }}
+                warnEls.forEach(el => {{
                     if (items.length < 4) {{
                         const titleEl = el.querySelector('.timeline-title, .finding-title');
                         const timeEl = el.querySelector('.timeline-time');
                         if (titleEl) {{
                             const title = titleEl.textContent.trim();
-                            const timeStr = timeEl ? ` [${{timeEl.textContent.trim()}}]` : '';
-                            const line = `• ⚠️ ${{title}}${{timeStr}}`;
-                            if (!items.includes(line)) {{
-                                items.push(line);
+                            if (!seenTitles.has(title)) {{
+                                seenTitles.add(title);
+                                const timeStr = timeEl ? ` [${{timeEl.textContent.trim()}}]` : '';
+                                items.push(`• ⚠️ ${{title}}${{timeStr}}`);
                             }}
                         }}
                     }}
@@ -1590,13 +1766,54 @@ ${{itemsText}}
 }
 
 pub fn save_html_report_file(report: &ScanReport, duration_secs: f64) -> std::io::Result<String> {
-    let now = chrono::Local::now();
-    let filename = format!("grind_scan_report_{}.html", now.format("%Y%m%d_%H%M%S"));
-    let html = generate_html_report(report, duration_secs);
+    save_html_report_file_with_lang(report, duration_secs, crate::i18n::Language::current())
+}
 
-    let mut file = File::create(&filename)?;
-    file.write_all(html.as_bytes())?;
-    Ok(filename)
+pub fn save_html_report_file_with_lang(
+    report: &ScanReport,
+    duration_secs: f64,
+    lang: crate::i18n::Language,
+) -> std::io::Result<String> {
+    let now = chrono::Local::now();
+    let base = format!("grind_scan_report_{}", now.format("%Y%m%d_%H%M%S"));
+    let html = generate_html_report_with_lang(report, duration_secs, lang);
+
+    for attempt in 0..100u32 {
+        let filename = if attempt == 0 {
+            format!("{}.html", base)
+        } else {
+            format!("{}_{}.html", base, attempt)
+        };
+
+        // Never overwrite an existing file or symlink
+        if std::fs::symlink_metadata(&filename).is_ok() {
+            continue;
+        }
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+
+        match opts.open(&filename) {
+            Ok(mut file) => {
+                file.write_all(html.as_bytes())?;
+                file.flush()?;
+                return Ok(filename);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Unable to allocate unique HTML report filename",
+    ))
 }
 
 #[cfg(test)]
@@ -1638,7 +1855,29 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_html_report_contains_seal_and_no_opsec_leaks() {
+    fn test_sanitize_opsec_balanced_parens_and_markers() {
+        let nested = "Wykryto klasę JVM (Wzorzec: 'Lcom/cheat/Main;(Ljava/lang/String;)V') w pamięci (Rule: Secret_Yara_Rule)";
+        assert_eq!(
+            sanitize_opsec_description(nested),
+            "Wykryto klasę JVM w pamięci"
+        );
+
+        let english = "Detected cheat artifact (Pattern: 'foo(bar)') with (Signature: 'abc(123)')";
+        assert_eq!(
+            sanitize_opsec_description(english),
+            "Detected cheat artifact with"
+        );
+
+        assert!(is_sensitive_opsec_evidence("Matched Rule"));
+        assert!(is_sensitive_opsec_evidence("Matched Signature"));
+        assert!(is_sensitive_opsec_evidence("Rule Name"));
+        assert!(is_sensitive_opsec_evidence("YARA Match"));
+        assert!(is_sensitive_opsec_evidence("Detected Classes"));
+        assert!(is_sensitive_opsec_evidence("Signature"));
+    }
+
+    #[test]
+    fn test_generate_html_report_has_no_seal_and_no_opsec_leaks() {
         let mut report = ScanReport::new(true);
         report.add(
             ScanFinding::new(
@@ -1651,7 +1890,7 @@ mod tests {
             .with_evidence("Adres pamięci", "0x7FFE2000"),
         );
 
-        let html = generate_html_report(&report, 2.5);
+        let html = generate_html_report_with_lang(&report, 2.5, crate::i18n::Language::Polish);
 
         // Cheat name must be visible:
         assert!(html.contains("Pulse Client"));
@@ -1682,7 +1921,7 @@ mod tests {
             "Wykryto ostrzeżenie",
         ));
 
-        let html = generate_html_report(&report, 1.0);
+        let html = generate_html_report_with_lang(&report, 1.0, crate::i18n::Language::Polish);
         assert!(html.contains("data-level=\"detection\""));
         assert!(html.contains("data-level=\"warning\""));
         assert!(html.contains("filterFindings('detection')"));
@@ -1705,7 +1944,7 @@ mod tests {
             .with_evidence("Nazwa pliku", "loader.jar"),
         );
 
-        let html = generate_html_report(&report, 1.2);
+        let html = generate_html_report_with_lang(&report, 1.2, crate::i18n::Language::Polish);
         assert!(html.contains("timeline-container"));
         assert!(html.contains("2026-10-05 20:32:58"));
         assert!(html.contains("22m temu"));
@@ -1715,13 +1954,14 @@ mod tests {
 
     #[test]
     fn test_generate_discord_report_clean_and_detected() {
-        // 1. Clean report
+        // 1. Clean report (explicit Polish)
         let report_clean = ScanReport::new(true);
-        let discord_clean = generate_discord_report(&report_clean, 2.5);
+        let discord_clean =
+            generate_discord_report_with_lang(&report_clean, 2.5, crate::i18n::Language::Polish);
         assert!(discord_clean.contains("UNDETECTED"));
         assert!(discord_clean.contains("System czysty"));
 
-        // 2. Report with detection and evidence (without OPSEC leak)
+        // 2. Report with detection, evidence, and markdown/mention injection attempt (without OPSEC leak)
         let mut report_det = ScanReport::new(true);
         report_det.target_process = Some("javaw.exe".to_string());
         report_det.target_pid = Some(4321);
@@ -1730,17 +1970,20 @@ mod tests {
                 "Doomsday Ghost Client Core",
                 crate::report::FindingCategory::MemoryInspection,
                 VerdictLevel::Detection,
-                "Wykryto moduł Doomsday Client (Wzorzec: 'doomsdayclient')",
+                "Wykryto moduł Doomsday Client @everyone `injected`\nline2 (Wzorzec: 'doomsdayclient')",
             )
             .with_evidence("Adres pamięci", "0x7FFE1234")
             .with_evidence("Matched Keyword", "doomsdayclient"), // Should be hidden
         );
 
-        let discord_det = generate_discord_report(&report_det, 3.1);
+        let discord_det =
+            generate_discord_report_with_lang(&report_det, 3.1, crate::i18n::Language::Polish);
         assert!(discord_det.contains("DETECTED"));
         assert!(discord_det.contains("Doomsday Ghost Client Core"));
         assert!(!discord_det.contains("Wzorzec:"));
         assert!(!discord_det.contains("Matched Keyword"));
+        assert!(!discord_det.contains("@everyone"));
+        assert!(discord_det.contains("@\u{200B}everyone"));
         assert!(discord_det.contains("0x7FFE1234"));
     }
 
@@ -1843,15 +2086,31 @@ mod tests {
             let script_end = html.find("</script>").expect("script tag end");
             let script = &html[script_start + 8..script_end];
 
-            let path = format!("target/test_script_{:?}.js", lang);
+            let path = format!(
+                "target/test_script_{:?}_{}.js",
+                lang,
+                std::process::id()
+            );
+            let _ = std::fs::create_dir_all("target");
             std::fs::write(&path, script).expect("write script");
 
-            let status = std::process::Command::new("node")
+            let cmd_res = std::process::Command::new("node")
                 .arg("--check")
                 .arg(&path)
-                .status()
-                .expect("execute node");
-            assert!(status.success(), "Node syntax check failed for {:?}", lang);
+                .status();
+
+            let _ = std::fs::remove_file(&path);
+
+            match cmd_res {
+                Ok(status) => {
+                    assert!(status.success(), "Node syntax check failed for {:?}", lang);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Gracefully skip if node is not installed in the test environment
+                    return;
+                }
+                Err(e) => panic!("Failed to execute node: {}", e),
+            }
         }
     }
 }

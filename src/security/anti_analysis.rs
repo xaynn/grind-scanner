@@ -78,9 +78,12 @@ pub fn enable_debug_privilege() -> bool {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
+        // Must capture GetLastError() before CloseHandle(), because AdjustTokenPrivileges
+        // returns non-zero even on ERROR_NOT_ALL_ASSIGNED (1300).
+        let err = windows_sys::Win32::Foundation::GetLastError();
 
         windows_sys::Win32::Foundation::CloseHandle(token);
-        result != 0
+        result != 0 && err == windows_sys::Win32::Foundation::ERROR_SUCCESS
     }
 }
 
@@ -157,15 +160,10 @@ unsafe fn check_peb_debug_flags() -> bool {
         );
         if !peb.is_null() {
             // BeingDebugged flag at offset +0x02
+            // Note: NtGlobalFlag (offset +0xBC) is intentionally NOT used as a standalone crash trigger,
+            // because legitimate GFlags / PageHeap / AppVerifier configurations set bits 0x70 without an active debugger.
             let being_debugged = *peb.add(0x02);
             if being_debugged != 0 {
-                return true;
-            }
-
-            // NtGlobalFlag at offset +0xBC (DWORD)
-            // FLG_HEAP_ENABLE_TAIL_CHECK (0x10) | FLG_HEAP_ENABLE_FREE_CHECK (0x20) | FLG_HEAP_VALIDATE_PARAMETERS (0x40) = 0x70
-            let nt_global_flag = *(peb.add(0xBC) as *const u32);
-            if (nt_global_flag & 0x70) == 0x70 {
                 return true;
             }
         }
@@ -184,7 +182,7 @@ unsafe fn check_nt_query_process_debug() -> bool {
         if let Some(proc) = proc_addr {
             let nt_query_info: NtQueryInformationProcessFn = std::mem::transmute(proc);
 
-            // A. ProcessDebugPort (klasa 7)
+            // A. ProcessDebugPort (class 7)
             let mut debug_port: usize = 0;
             let status1 = nt_query_info(
                 GetCurrentProcess(),
@@ -197,7 +195,7 @@ unsafe fn check_nt_query_process_debug() -> bool {
                 return true;
             }
 
-            // B. ProcessDebugObjectHandle (klasa 30 / 0x1E)
+            // B. ProcessDebugObjectHandle (class 30 / 0x1E)
             let mut debug_object: HANDLE = std::ptr::null_mut();
             let status2 = nt_query_info(
                 GetCurrentProcess(),
@@ -207,10 +205,11 @@ unsafe fn check_nt_query_process_debug() -> bool {
                 std::ptr::null_mut(),
             );
             if status2 == 0 && !debug_object.is_null() {
+                windows_sys::Win32::Foundation::CloseHandle(debug_object);
                 return true;
             }
 
-            // C. ProcessDebugFlags (klasa 31 / 0x1F)
+            // C. ProcessDebugFlags (class 31 / 0x1F)
             let mut debug_flags: u32 = 0;
             let status3 = nt_query_info(
                 GetCurrentProcess(),
@@ -237,7 +236,10 @@ unsafe fn check_hardware_breakpoints() -> bool {
         ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
 
         if GetThreadContext(GetCurrentThread(), &mut ctx) != 0 {
-            if ctx.Dr0 != 0 || ctx.Dr1 != 0 || ctx.Dr2 != 0 || ctx.Dr3 != 0 {
+            // Require at least one local/global enable bit in DR7 (bits 0..=7) to avoid false positives from stale DR0..DR3 values
+            if (ctx.Dr7 & 0xFF) != 0
+                && (ctx.Dr0 != 0 || ctx.Dr1 != 0 || ctx.Dr2 != 0 || ctx.Dr3 != 0)
+            {
                 return true;
             }
         }
@@ -249,7 +251,6 @@ unsafe fn check_hardware_breakpoints() -> bool {
 /// and crashes immediately if dynamic attachment is attempted.
 pub fn start_anti_debug_watchdog() {
     std::thread::Builder::new()
-        .name("integrity-guard".to_string())
         .spawn(move || {
             crate::security::hardening::hide_current_thread_from_debugger();
             loop {

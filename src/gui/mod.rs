@@ -5,9 +5,9 @@ use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, ProgressBar, RichText,
     Stroke, Ui, Vec2,
 };
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FinalVerdict {
@@ -51,9 +51,9 @@ impl FinalVerdict {
 
     pub fn color(&self) -> Color32 {
         match self {
-            FinalVerdict::Detected => Color32::from_rgb(255, 35, 75),     // Crimson / Red
-            FinalVerdict::Suspicious => Color32::from_rgb(255, 185, 10),  // Amber / Gold
-            FinalVerdict::Undetected => Color32::from_rgb(0, 230, 118),   // Emerald / Green
+            FinalVerdict::Detected => Color32::from_rgb(255, 35, 75),    // Crimson / Red
+            FinalVerdict::Suspicious => Color32::from_rgb(255, 185, 10), // Amber / Gold
+            FinalVerdict::Undetected => Color32::from_rgb(0, 230, 118),  // Emerald / Green
         }
     }
 
@@ -123,50 +123,47 @@ enum AppState {
         copied_timer: f32,
         copied_discord_timer: f32,
     },
+    Error {
+        message: String,
+    },
 }
 
 pub struct GrindScannerApp {
     is_admin: bool,
-    is_debugged: bool,
     lang: crate::i18n::Language,
     state: AppState,
 }
 
 impl GrindScannerApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crash_if_debugged();
+
+        // Apply post-init hardening (ProcessSignaturePolicy) now that OpenGL/WGL drivers are loaded
+        crate::security::hardening::apply_post_init_hardening();
+
+        // Apply Dark Cyber theme visuals once at initialization
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(11, 15, 23);
+        visuals.window_fill = Color32::from_rgb(11, 15, 23);
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(20, 26, 38);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(26, 34, 50);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 50, 75);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(0, 180, 216);
+        cc.egui_ctx.set_visuals(visuals);
+
         let is_admin = is_elevated();
-        let is_debugged = false;
         let lang = crate::i18n::Language::current();
+        let state = Self::spawn_scan_state(is_admin, lang);
 
-        let initial_stage = if lang.is_polish() {
-            "Inicjalizacja procedury śledczej...".to_string()
-        } else {
-            "Initializing forensic scan procedure...".to_string()
-        };
-
-        let mut app = Self {
+        Self {
             is_admin,
-            is_debugged,
             lang,
-            state: AppState::Scanning {
-                stage_name: initial_stage,
-                step: 1,
-                total_steps: 17,
-                memory_mb: 0,
-                start_time: Instant::now(),
-                receiver: channel().1,
-            },
-        };
-
-        // Automatically start scanning immediately on launch
-        app.start_scan();
-        app
+            state,
+        }
     }
 
-    fn start_scan(&mut self) {
+    fn spawn_scan_state(is_admin: bool, lang: crate::i18n::Language) -> AppState {
         let (sender, receiver) = channel();
-        let is_admin = self.is_admin;
 
         thread::spawn(move || {
             crash_if_debugged();
@@ -179,40 +176,36 @@ impl GrindScannerApp {
                 let _ = sender_clone.send(event);
             });
 
+            // Save sanitized JSON before emitting the single ScanEvent::Finished
             let _ = report.save_to_json("scan_report.json");
             let _ = sender.send(ScanEvent::Finished(report));
         });
 
-        let start_stage = if self.lang.is_polish() {
+        let start_stage = if lang.is_polish() {
             "Weryfikacja integralności skanera i API...".to_string()
         } else {
             "Verifying scanner integrity and WinAPI...".to_string()
         };
 
-        self.state = AppState::Scanning {
+        AppState::Scanning {
             stage_name: start_stage,
             step: 1,
             total_steps: 17,
             memory_mb: 0,
             start_time: Instant::now(),
             receiver,
-        };
+        }
+    }
+
+    fn start_scan(&mut self) {
+        self.state = Self::spawn_scan_state(self.is_admin, self.lang);
     }
 }
 
 impl eframe::App for GrindScannerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Dark Cyber theme visuals
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(11, 15, 23);
-        visuals.window_fill = Color32::from_rgb(11, 15, 23);
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(20, 26, 38);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(26, 34, 50);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 50, 75);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(0, 180, 216);
-        ctx.set_visuals(visuals);
-
         let mut scan_finished_report = None;
+        let mut scan_disconnected = false;
 
         if let AppState::Scanning {
             ref mut stage_name,
@@ -223,31 +216,44 @@ impl eframe::App for GrindScannerApp {
             ref receiver,
         } = self.state
         {
-            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(50));
 
-            while let Ok(event) = receiver.try_recv() {
-                match event {
-                    ScanEvent::Stage { name, step: s, total: t } => {
-                        *stage_name = name;
-                        *step = s;
-                        *total_steps = t;
-                    }
-                    ScanEvent::MemoryProgress { scanned_mb } => {
-                        *memory_mb = scanned_mb;
-                    }
-                    ScanEvent::Finished(report) => {
-                        let duration = start_time.elapsed().as_secs_f64();
-                        scan_finished_report = Some((report, duration));
+            loop {
+                match receiver.try_recv() {
+                    Ok(event) => match event {
+                        ScanEvent::Stage {
+                            name,
+                            step: s,
+                            total: t,
+                        } => {
+                            *stage_name = name;
+                            *step = s;
+                            *total_steps = t;
+                        }
+                        ScanEvent::MemoryProgress { scanned_mb } => {
+                            *memory_mb = scanned_mb;
+                        }
+                        ScanEvent::Finished(report) => {
+                            let duration = start_time.elapsed().as_secs_f64();
+                            scan_finished_report = Some((report, duration));
+                            break;
+                        }
+                        _ => {}
+                    },
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        scan_disconnected = true;
                         break;
                     }
-                    _ => {}
                 }
             }
         }
 
         // Automatically generate and save HTML report upon scan completion
         if let Some((report, duration)) = scan_finished_report {
-            let html_path = crate::report_export::save_html_report_file(&report, duration).ok();
+            let html_path =
+                crate::report_export::save_html_report_file_with_lang(&report, duration, self.lang)
+                    .ok();
             let verdict = FinalVerdict::from_report(&report);
 
             self.state = AppState::Results {
@@ -258,12 +264,19 @@ impl eframe::App for GrindScannerApp {
                 copied_timer: 0.0,
                 copied_discord_timer: 0.0,
             };
+        } else if scan_disconnected {
+            let message = if self.lang.is_polish() {
+                "Wątek skanowania zakończył działanie przedwcześnie z powodu nieoczekiwanego błędu.".to_string()
+            } else {
+                "The scanner worker thread terminated unexpectedly before completing the scan.".to_string()
+            };
+            self.state = AppState::Error { message };
         }
 
         let mut should_rescan = false;
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            render_logo_header(ui, self.is_admin, self.is_debugged);
+            render_logo_header(ui, self.is_admin);
 
             match self.state {
                 AppState::Scanning {
@@ -275,7 +288,15 @@ impl eframe::App for GrindScannerApp {
                     ..
                 } => {
                     let elapsed = start_time.elapsed().as_secs_f32();
-                    render_scanning(ui, stage_name, step, total_steps, memory_mb, elapsed, self.lang);
+                    render_scanning(
+                        ui,
+                        stage_name,
+                        step,
+                        total_steps,
+                        memory_mb,
+                        elapsed,
+                        self.lang,
+                    );
                 }
                 AppState::Results {
                     ref report,
@@ -285,11 +306,15 @@ impl eframe::App for GrindScannerApp {
                     ref mut copied_timer,
                     ref mut copied_discord_timer,
                 } => {
+                    let dt = ctx.input(|i| i.stable_dt);
                     if *copied_timer > 0.0 {
-                        *copied_timer -= ctx.input(|i| i.stable_dt);
+                        *copied_timer = (*copied_timer - dt).max(0.0);
                     }
                     if *copied_discord_timer > 0.0 {
-                        *copied_discord_timer -= ctx.input(|i| i.stable_dt);
+                        *copied_discord_timer = (*copied_discord_timer - dt).max(0.0);
+                    }
+                    if *copied_timer > 0.0 || *copied_discord_timer > 0.0 {
+                        ctx.request_repaint_after(Duration::from_millis(100));
                     }
                     should_rescan = render_results(
                         ui,
@@ -302,6 +327,9 @@ impl eframe::App for GrindScannerApp {
                         self.lang,
                     );
                 }
+                AppState::Error { ref message } => {
+                    should_rescan = render_error(ui, message, self.lang);
+                }
             }
 
             ui.add_space(8.0);
@@ -312,6 +340,60 @@ impl eframe::App for GrindScannerApp {
             self.start_scan();
         }
     }
+}
+
+fn render_error(ui: &mut Ui, message: &str, lang: crate::i18n::Language) -> bool {
+    let mut should_rescan = false;
+    ui.add_space(16.0);
+
+    Frame::NONE
+        .fill(Color32::from_rgb(42, 14, 20))
+        .corner_radius(CornerRadius::same(12))
+        .stroke(Stroke::new(1.5_f32, Color32::from_rgb(180, 25, 55)))
+        .inner_margin(Margin::same(22))
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                let title = if lang.is_polish() {
+                    "\u{26A0} BŁĄD SKANOWANIA"
+                } else {
+                    "\u{26A0} SCAN ERROR"
+                };
+                ui.label(
+                    RichText::new(title)
+                        .size(22.0)
+                        .strong()
+                        .color(Color32::from_rgb(255, 85, 105)),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(message)
+                        .size(12.5)
+                        .color(Color32::from_rgb(225, 232, 240)),
+                );
+                ui.add_space(16.0);
+
+                let rescan_text = if lang.is_polish() {
+                    "🔄 Skanuj ponownie"
+                } else {
+                    "🔄 Scan Again"
+                };
+                let btn_rescan = Button::new(
+                    RichText::new(rescan_text)
+                        .size(13.0)
+                        .strong()
+                        .color(Color32::BLACK),
+                )
+                .fill(Color32::from_rgb(0, 229, 255))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(220.0, 32.0));
+
+                if ui.add(btn_rescan).clicked() {
+                    should_rescan = true;
+                }
+            });
+        });
+
+    should_rescan
 }
 
 fn render_footer(ui: &mut Ui, lang: crate::i18n::Language) {
@@ -341,9 +423,7 @@ fn render_footer(ui: &mut Ui, lang: crate::i18n::Language) {
                             .color(Color32::from_rgb(0, 229, 255)),
                     );
                     if link.clicked() {
-                        let _ = std::process::Command::new("cmd")
-                            .args(["/C", "start", "", "https://dc.xgrind.pl"])
-                            .spawn();
+                        open_with_shell_execute("https://dc.xgrind.pl");
                     }
                     let hover_tip = if lang.is_polish() {
                         "Kliknij, aby dołączyć do serwera Discord (dc.xgrind.pl)"
@@ -357,22 +437,33 @@ fn render_footer(ui: &mut Ui, lang: crate::i18n::Language) {
     });
 }
 
-fn render_logo_header(ui: &mut Ui, is_admin: bool, is_debugged: bool) {
+fn render_logo_header(ui: &mut Ui, is_admin: bool) {
     ui.vertical_centered(|ui| {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 if is_admin {
-                    ui.label(RichText::new("🛡 ELEVATED").size(10.0).strong().color(Color32::from_rgb(0, 230, 118)));
+                    ui.label(
+                        RichText::new("🛡 ELEVATED")
+                            .size(10.0)
+                            .strong()
+                            .color(Color32::from_rgb(0, 230, 118)),
+                    );
                 } else {
-                    ui.label(RichText::new("⚠ STANDARD").size(10.0).strong().color(Color32::from_rgb(255, 179, 0)));
-                }
-                if is_debugged {
-                    ui.label(RichText::new("⚡ DEBUGGER").size(10.0).strong().color(Color32::from_rgb(255, 23, 68)));
+                    ui.label(
+                        RichText::new("⚠ STANDARD")
+                            .size(10.0)
+                            .strong()
+                            .color(Color32::from_rgb(255, 179, 0)),
+                    );
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("v1.0.0").size(10.0).color(Color32::from_rgb(100, 120, 140)));
+                ui.label(
+                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .size(10.0)
+                        .color(Color32::from_rgb(100, 120, 140)),
+                );
             });
         });
 
@@ -527,7 +618,15 @@ fn render_results(
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(10, 4))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(format!("DETECTIONS: {}", report.detections_count())).size(11.0).strong().color(det_color));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "DETECTIONS: {}",
+                                            report.detections_count()
+                                        ))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(det_color),
+                                    );
                                 });
 
                             let warn_color = if report.warnings_count() > 0 {
@@ -540,7 +639,15 @@ fn render_results(
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(10, 4))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(format!("WARNINGS: {}", report.warnings_count())).size(11.0).strong().color(warn_color));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "WARNINGS: {}",
+                                            report.warnings_count()
+                                        ))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(warn_color),
+                                    );
                                 });
 
                             let time_pill = if lang.is_polish() {
@@ -553,7 +660,11 @@ fn render_results(
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(10, 4))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(time_pill).size(11.0).color(Color32::from_rgb(140, 165, 190)));
+                                    ui.label(
+                                        RichText::new(time_pill)
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(140, 165, 190)),
+                                    );
                                 });
                         });
                     });
@@ -563,7 +674,7 @@ fn render_results(
 
     ui.add_space(10.0);
 
-    // HTML Report Card
+    // HTML Report & Actions Card
     Frame::NONE
         .fill(Color32::from_rgb(16, 22, 34))
         .corner_radius(CornerRadius::same(10))
@@ -610,42 +721,83 @@ fn render_results(
                     if ui.add(btn_open).clicked() {
                         open_file_in_browser(path);
                     }
-
-                    ui.add_space(8.0);
-
-                    // Copy Discord summary report button for staff
-                    let is_copied_discord = *copied_discord_timer > 0.0;
-                    let discord_btn_text = if is_copied_discord {
-                        if lang.is_polish() { "✓ SKOPIOWANO RAPORT DLA ADMINISTRACJI!" } else { "✓ COPIED REPORT FOR STAFF!" }
+                } else {
+                    let fail_msg = if lang.is_polish() {
+                        "⚠ Nie udało się wygenerować raportu HTML"
                     } else {
-                        if lang.is_polish() { "📋 KOPIUJ RAPORT DLA ADMINISTRACJI (DISCORD)" } else { "📋 COPY REPORT FOR STAFF (DISCORD)" }
+                        "⚠ Failed to generate HTML report"
                     };
-                    let btn_discord = Button::new(
-                        RichText::new(discord_btn_text)
+                    ui.label(
+                        RichText::new(fail_msg)
                             .size(12.0)
-                            .strong()
-                            .color(if is_copied_discord { Color32::from_rgb(0, 230, 118) } else { Color32::from_rgb(160, 185, 255) }),
-                    )
-                    .fill(Color32::from_rgb(22, 28, 44))
-                    .stroke(Stroke::new(1.0_f32, if is_copied_discord { Color32::from_rgb(0, 230, 118) } else { Color32::from_rgb(88, 101, 242) }))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(300.0, 30.0));
+                            .color(Color32::from_rgb(255, 179, 0)),
+                    );
+                }
 
-                    if ui.add(btn_discord).clicked() {
-                        let discord_text = crate::report_export::generate_discord_report(report, duration_secs);
-                        ui.ctx().copy_text(discord_text);
-                        *copied_discord_timer = 2.0;
+                ui.add_space(8.0);
+
+                // Copy Discord summary report button for staff (always available even if HTML save failed)
+                let is_copied_discord = *copied_discord_timer > 0.0;
+                let discord_btn_text = if is_copied_discord {
+                    if lang.is_polish() {
+                        "✓ SKOPIOWANO RAPORT DLA ADMINISTRACJI!"
+                    } else {
+                        "✓ COPIED REPORT FOR STAFF!"
                     }
+                } else if lang.is_polish() {
+                    "📋 KOPIUJ RAPORT DLA ADMINISTRACJI (DISCORD)"
+                } else {
+                    "📋 COPY REPORT FOR STAFF (DISCORD)"
+                };
+                let btn_discord = Button::new(
+                    RichText::new(discord_btn_text)
+                        .size(12.0)
+                        .strong()
+                        .color(if is_copied_discord {
+                            Color32::from_rgb(0, 230, 118)
+                        } else {
+                            Color32::from_rgb(160, 185, 255)
+                        }),
+                )
+                .fill(Color32::from_rgb(22, 28, 44))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if is_copied_discord {
+                        Color32::from_rgb(0, 230, 118)
+                    } else {
+                        Color32::from_rgb(88, 101, 242)
+                    },
+                ))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(300.0, 30.0));
 
-                    ui.add_space(8.0);
+                if ui.add(btn_discord).clicked() {
+                    let discord_text = crate::report_export::generate_discord_report_with_lang(
+                        report,
+                        duration_secs,
+                        lang,
+                    );
+                    ui.ctx().copy_text(discord_text);
+                    *copied_discord_timer = 2.0;
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
 
-                    ui.horizontal(|ui| {
-                        ui.centered_and_justified(|ui| {
-                            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(path) = saved_html_path {
                                 let copy_path_text = if *copied_timer > 0.0 {
-                                    if lang.is_polish() { "✓ SKOPIOWANO" } else { "✓ COPIED" }
+                                    if lang.is_polish() {
+                                        "✓ SKOPIOWANO"
+                                    } else {
+                                        "✓ COPIED"
+                                    }
+                                } else if lang.is_polish() {
+                                    "📋 Kopiuj ścieżkę"
                                 } else {
-                                    if lang.is_polish() { "📋 Kopiuj ścieżkę" } else { "📋 Copy path" }
+                                    "📋 Copy path"
                                 };
                                 let btn_copy = Button::new(
                                     RichText::new(copy_path_text)
@@ -667,41 +819,80 @@ fn render_results(
                                         ui.ctx().copy_text(path.clone());
                                     }
                                     *copied_timer = 2.0;
+                                    ui.ctx().request_repaint_after(Duration::from_millis(100));
                                 }
+                            }
 
-                                let rescan_text = if lang.is_polish() {
-                                    "🔄 Skanuj ponownie"
-                                } else {
-                                    "🔄 Scan Again"
-                                };
-                                let btn_rescan = Button::new(
-                                    RichText::new(rescan_text)
-                                        .size(11.5)
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(28, 38, 56))
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(Vec2::new(145.0, 28.0));
+                            let rescan_text = if lang.is_polish() {
+                                "🔄 Skanuj ponownie"
+                            } else {
+                                "🔄 Scan Again"
+                            };
+                            let btn_rescan = Button::new(
+                                RichText::new(rescan_text)
+                                    .size(11.5)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(28, 38, 56))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(145.0, 28.0));
 
-                                if ui.add(btn_rescan).clicked() {
-                                    should_rescan = true;
-                                }
-                            });
+                            if ui.add(btn_rescan).clicked() {
+                                should_rescan = true;
+                            }
                         });
                     });
-                } else {
-                    let fail_msg = if lang.is_polish() {
-                        "⚠ Nie udało się wygenerować raportu HTML"
-                    } else {
-                        "⚠ Failed to generate HTML report"
-                    };
-                    ui.label(RichText::new(fail_msg).size(12.0).color(Color32::from_rgb(255, 179, 0)));
-                }
+                });
             });
         });
 
     should_rescan
 }
+
+#[cfg(windows)]
+fn open_with_shell_execute(target: &str) {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+
+    type ShellExecuteWFn = unsafe extern "system" fn(
+        hwnd: *mut c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+
+    static SHELL_EXECUTE_W: OnceLock<Option<ShellExecuteWFn>> = OnceLock::new();
+    let func = *SHELL_EXECUTE_W.get_or_init(|| unsafe {
+        let h_mod = LoadLibraryA(b"shell32.dll\0".as_ptr());
+        if h_mod.is_null() {
+            return None;
+        }
+        GetProcAddress(h_mod, b"ShellExecuteW\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, ShellExecuteWFn>(p))
+    });
+
+    if let Some(shell_execute_w) = func {
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+        const SW_SHOWNORMAL: i32 = 1;
+        unsafe {
+            shell_execute_w(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn open_with_shell_execute(_target: &str) {}
 
 fn open_file_in_browser(path: &str) {
     let mut target = match std::fs::canonicalize(path) {
@@ -711,75 +902,13 @@ fn open_file_in_browser(path: &str) {
     if let Some(stripped) = target.strip_prefix(r"\\?\") {
         target = stripped.to_string();
     }
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", &target])
-        .spawn();
-}
-
-pub fn is_sensitive_opsec_evidence(key: &str) -> bool {
-    let lower = key.to_lowercase();
-    lower.contains("matched keyword")
-        || lower.contains("sygnatura")
-        || lower.contains("wzorzec")
-        || lower.contains("nazwa reguły")
-        || lower.contains("pattern")
-        || lower.contains("wykryte klasy")
-        || lower.contains("wykryte sygnatury")
-}
-
-pub fn sanitize_opsec_description(desc: &str) -> String {
-    if let Some(idx) = desc.find("(Wzorzec:") {
-        if let Some(end) = desc[idx..].find(')') {
-            let before = desc[..idx].trim_end();
-            let after = desc[idx + end + 1..].trim_start();
-            if after.is_empty() {
-                return before.to_string();
-            } else {
-                return format!("{} {}", before, after);
-            }
-        }
-    }
-    desc.to_string()
-}
-
-#[allow(dead_code)]
-pub fn format_report_text(report: &ScanReport) -> String {
-    let mut out = String::new();
-    out.push_str("================================================================================\n");
-    out.push_str("                         GRIND SCANNER - RAPORT ŚLEDCZY                         \n");
-    out.push_str("================================================================================\n");
-    out.push_str(&format!("Timestamp:        {}\n", report.timestamp));
-    out.push_str(&format!("Elevation (Admin): {}\n", if report.is_admin { "YES" } else { "NO" }));
-    if let Some(ref target) = report.target_process {
-        out.push_str(&format!("Target Process:   {} (PID: {})\n", target, report.target_pid.unwrap_or(0)));
-    }
-    out.push_str("--------------------------------------------------------------------------------\n");
-    out.push_str(&format!(
-        "Detections: {} | Warnings: {} | Info: {}\n",
-        report.detections_count(),
-        report.warnings_count(),
-        report.info_count()
-    ));
-    out.push_str("================================================================================\n\n");
-
-    for finding in &report.findings {
-        out.push_str(&format!("[{}] {} [{}]\n", finding.level, finding.name, finding.category));
-        let clean_desc = sanitize_opsec_description(&finding.description);
-        out.push_str(&format!("  Details: {}\n", clean_desc));
-        for (k, v) in &finding.evidence {
-            if !is_sensitive_opsec_evidence(k) {
-                out.push_str(&format!("  > {}: {}\n", k, v));
-            }
-        }
-        out.push('\n');
-    }
-
-    out
+    open_with_shell_execute(&target);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report_export::{is_sensitive_opsec_evidence, sanitize_opsec_description};
 
     #[test]
     fn test_is_sensitive_opsec_evidence() {
@@ -814,9 +943,16 @@ mod tests {
     fn test_final_verdict_icons_render_cleanly() {
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |_| {});
-        for verdict in &[FinalVerdict::Detected, FinalVerdict::Suspicious, FinalVerdict::Undetected] {
+        for verdict in &[
+            FinalVerdict::Detected,
+            FinalVerdict::Suspicious,
+            FinalVerdict::Undetected,
+        ] {
             let icon = verdict.icon();
-            assert!(!icon.contains('\u{fe0f}'), "Icons in GUI must not contain variation selectors like \\u{{FE0F}} which break egui rendering");
+            assert!(
+                !icon.contains('\u{fe0f}'),
+                "Icons in GUI must not contain variation selectors like \\u{{FE0F}} which break egui rendering"
+            );
             ctx.fonts(|f| {
                 let job = egui::text::LayoutJob::simple_singleline(
                     format!("{} {}", icon, verdict.title(crate::i18n::Language::Polish)),

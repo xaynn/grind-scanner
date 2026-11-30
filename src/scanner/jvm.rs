@@ -1,26 +1,79 @@
 use crate::report::{FindingCategory, ScanFinding, ScanReport, VerdictLevel};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::io::Read;
 use std::mem::zeroed;
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
-use std::io::Read;
+use std::sync::OnceLock;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, FreeLibrary, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE, HMODULE,
+    INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
     Thread32First, Thread32Next, MODULEENTRY32W, PROCESSENTRY32W, THREADENTRY32,
     TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::Memory::{
     VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE,
     PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
     PAGE_READONLY, PAGE_READWRITE,
 };
-use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::ProcessStatus::GetModuleFileNameExW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetProcessId, GetProcessTimes, OpenProcess, OpenThread,
-    PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, THREAD_QUERY_INFORMATION,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    THREAD_QUERY_INFORMATION,
 };
+
+const PAGE_NOACCESS_VAL: u32 = 0x01;
+const PAGE_WRITECOPY_VAL: u32 = 0x08;
+const PAGE_GUARD_VAL: u32 = 0x100;
+
+#[inline]
+fn is_readable_protect(protect: u32) -> bool {
+    if protect == 0 || (protect & PAGE_GUARD_VAL) != 0 || (protect & 0xFF) == PAGE_NOACCESS_VAL {
+        return false;
+    }
+    matches!(
+        protect & 0xFF,
+        PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY_VAL
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
+#[inline]
+fn is_executable_protect(protect: u32) -> bool {
+    if protect == 0 || (protect & PAGE_GUARD_VAL) != 0 || (protect & 0xFF) == PAGE_NOACCESS_VAL {
+        return false;
+    }
+    matches!(
+        protect & 0xFF,
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
+#[inline]
+fn is_rwx_protect(protect: u32) -> bool {
+    if protect == 0 || (protect & PAGE_GUARD_VAL) != 0 {
+        return false;
+    }
+    (protect & 0xFF) == PAGE_EXECUTE_READWRITE
+}
+
+fn get_system_root() -> String {
+    std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string())
+}
+
+fn get_system_root_lower() -> String {
+    get_system_root().to_lowercase()
+}
 
 #[repr(C)]
 struct ProcessBasicInformation {
@@ -133,37 +186,30 @@ pub fn identify_minecraft_process(cmdline: &str) -> (bool, String) {
 }
 
 /// Finds active Minecraft instances (strictly javaw.exe or java.exe)
-use std::collections::HashSet;
+type GetClassNameWFn = unsafe extern "system" fn(*mut c_void, *mut u16, i32) -> i32;
+type GetWindowThreadProcessIdFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> u32;
+
+struct EnumMinecraftWindowCtx {
+    pids: HashSet<u32>,
+    get_class: GetClassNameWFn,
+    get_pid: GetWindowThreadProcessIdFn,
+}
 
 unsafe extern "system" fn enum_minecraft_window_callback(hwnd: *mut c_void, lparam: isize) -> i32 {
     unsafe {
-        let pids = &mut *(lparam as *mut HashSet<u32>);
-        let user32 = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(b"user32.dll\0".as_ptr());
-        if user32.is_null() {
-            return 1;
-        }
-        type GetClassNameWFn = unsafe extern "system" fn(*mut c_void, *mut u16, i32) -> i32;
-        type GetWindowThreadProcessIdFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> u32;
+        let ctx = &mut *(lparam as *mut EnumMinecraftWindowCtx);
+        let mut class_buf = [0u16; 256];
+        let len = (ctx.get_class)(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if len > 0 {
+            let safe_len = (len as usize).min(class_buf.len());
+            let class_name = String::from_utf16_lossy(&class_buf[..safe_len]);
+            let lower_class = class_name.to_lowercase();
 
-        let p_class = windows_sys::Win32::System::LibraryLoader::GetProcAddress(user32, b"GetClassNameW\0".as_ptr());
-        let p_pid = windows_sys::Win32::System::LibraryLoader::GetProcAddress(user32, b"GetWindowThreadProcessId\0".as_ptr());
-
-        if let (Some(f_class), Some(f_pid)) = (p_class, p_pid) {
-            let get_class: GetClassNameWFn = std::mem::transmute(f_class);
-            let get_pid: GetWindowThreadProcessIdFn = std::mem::transmute(f_pid);
-
-            let mut class_buf = [0u16; 256];
-            let len = get_class(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
-            if len > 0 {
-                let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
-                let lower_class = class_name.to_lowercase();
-
-                if lower_class == "glfw30" || lower_class == "lwjgl" || lower_class.contains("minecraft") {
-                    let mut pid = 0u32;
-                    get_pid(hwnd, &mut pid);
-                    if pid > 4 {
-                        pids.insert(pid);
-                    }
+            if lower_class == "glfw30" || lower_class == "lwjgl" || lower_class.contains("minecraft") {
+                let mut pid = 0u32;
+                (ctx.get_pid)(hwnd, &mut pid);
+                if pid > 4 {
+                    ctx.pids.insert(pid);
                 }
             }
         }
@@ -176,15 +222,31 @@ unsafe extern "system" fn enum_minecraft_window_callback(hwnd: *mut c_void, lpar
 pub fn get_minecraft_window_pids() -> HashSet<u32> {
     let mut pids = HashSet::new();
     unsafe {
-        let user32 = windows_sys::Win32::System::LibraryLoader::LoadLibraryA(b"user32.dll\0".as_ptr());
+        let user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
         if !user32.is_null() {
-            type EnumWindowsFn = unsafe extern "system" fn(Option<unsafe extern "system" fn(*mut c_void, isize) -> i32>, isize) -> i32;
-            let p_enum = windows_sys::Win32::System::LibraryLoader::GetProcAddress(user32, b"EnumWindows\0".as_ptr());
-            if let Some(f_enum) = p_enum {
+            type EnumWindowsFn = unsafe extern "system" fn(
+                Option<unsafe extern "system" fn(*mut c_void, isize) -> i32>,
+                isize,
+            ) -> i32;
+
+            let p_enum = GetProcAddress(user32, b"EnumWindows\0".as_ptr());
+            let p_class = GetProcAddress(user32, b"GetClassNameW\0".as_ptr());
+            let p_pid = GetProcAddress(user32, b"GetWindowThreadProcessId\0".as_ptr());
+
+            if let (Some(f_enum), Some(f_class), Some(f_pid)) = (p_enum, p_class, p_pid) {
                 let enum_windows: EnumWindowsFn = std::mem::transmute(f_enum);
-                enum_windows(Some(enum_minecraft_window_callback), &mut pids as *mut _ as isize);
+                let mut ctx = EnumMinecraftWindowCtx {
+                    pids: HashSet::new(),
+                    get_class: std::mem::transmute(f_class),
+                    get_pid: std::mem::transmute(f_pid),
+                };
+                enum_windows(
+                    Some(enum_minecraft_window_callback),
+                    &mut ctx as *mut _ as isize,
+                );
+                pids = ctx.pids;
             }
-            windows_sys::Win32::Foundation::FreeLibrary(user32);
+            FreeLibrary(user32);
         }
     }
     pids
@@ -326,25 +388,73 @@ pub fn find_minecraft_processes() -> Vec<MinecraftProcess> {
     results
 }
 
-/// Extracts full command line (JVM arguments) from process PEB
+/// Extracts full command line (JVM arguments) via ProcessCommandLineInformation (60)
+/// with a safe x64 PEB fallback.
 pub fn get_process_command_line(handle: HANDLE) -> Option<String> {
     unsafe {
-        let ntdll = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
-            b"ntdll.dll\0".as_ptr(),
-        );
+        let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
         if ntdll.is_null() {
             return None;
         }
 
-        let func_ptr = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            ntdll,
-            b"NtQueryInformationProcess\0".as_ptr(),
-        );
-        if func_ptr.is_none() {
-            return None;
+        let func_ptr = GetProcAddress(ntdll, b"NtQueryInformationProcess\0".as_ptr())?;
+        let nt_query_info: NtQueryInformationProcessFn = std::mem::transmute(func_ptr);
+
+        // 1. Preferred method: NtQueryInformationProcess(ProcessCommandLineInformation = 60)
+        // Works cleanly for both 64-bit native and 32-bit WoW64 processes without manual PEB pointer chasing.
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            maximum_length: u16,
+            buffer: *const u16,
         }
 
-        let nt_query_info: NtQueryInformationProcessFn = std::mem::transmute(func_ptr);
+        const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+        const STATUS_BUFFER_TOO_SMALL: i32 = -1073741789; // 0xC0000023
+        const STATUS_BUFFER_OVERFLOW: i32 = -2147483643; // 0x80000005
+
+        let mut buf_bytes = 4096usize;
+        for _ in 0..3 {
+            let mut aligned_buf = vec![0usize; buf_bytes.div_ceil(std::mem::size_of::<usize>())];
+            let actual_bytes = aligned_buf.len() * std::mem::size_of::<usize>();
+            let mut ret_len = 0u32;
+            let status = nt_query_info(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                aligned_buf.as_mut_ptr() as *mut c_void,
+                actual_bytes as u32,
+                &mut ret_len,
+            );
+            if status == 0 && actual_bytes >= std::mem::size_of::<UnicodeString>() {
+                let us = &*(aligned_buf.as_ptr() as *const UnicodeString);
+                let byte_len = (us.length as usize) & !1;
+                if byte_len > 0 && !us.buffer.is_null() {
+                    let buf_start = aligned_buf.as_ptr() as usize;
+                    let buf_end = buf_start.saturating_add(actual_bytes);
+                    let str_start = us.buffer as usize;
+                    if let Some(str_end) = str_start.checked_add(byte_len) {
+                        if str_start >= buf_start && str_end <= buf_end {
+                            let slice = std::slice::from_raw_parts(us.buffer, byte_len / 2);
+                            return Some(String::from_utf16_lossy(slice));
+                        }
+                    }
+                }
+                break;
+            } else if status == STATUS_INFO_LENGTH_MISMATCH
+                || status == STATUS_BUFFER_TOO_SMALL
+                || status == STATUS_BUFFER_OVERFLOW
+            {
+                let next_size = (ret_len as usize).saturating_add(512).max(buf_bytes * 2);
+                if next_size > 256 * 1024 {
+                    break;
+                }
+                buf_bytes = next_size;
+            } else {
+                break;
+            }
+        }
+
+        // 2. Fallback: Safe PEB ReadProcessMemory path (x64)
         let mut pbi: ProcessBasicInformation = zeroed();
         let mut ret_len = 0u32;
 
@@ -363,60 +473,71 @@ pub fn get_process_command_line(handle: HANDLE) -> Option<String> {
         // On x64: PEB + 0x20 is ProcessParameters
         let peb_addr = pbi.peb_base_address as usize;
         let mut process_params_ptr: usize = 0;
-        let mut bytes_read = 0;
+        let mut bytes_read = 0usize;
 
-        let res = windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+        let res = ReadProcessMemory(
             handle,
-            (peb_addr + 0x20) as *const c_void,
+            peb_addr.checked_add(0x20)? as *const c_void,
             &mut process_params_ptr as *mut _ as *mut c_void,
-            8,
+            std::mem::size_of::<usize>(),
             &mut bytes_read,
         );
 
-        if res == 0 || process_params_ptr == 0 {
+        if res == 0 || bytes_read != std::mem::size_of::<usize>() || process_params_ptr == 0 {
             return None;
         }
 
-        // In RTL_USER_PROCESS_PARAMETERS:
+        // In RTL_USER_PROCESS_PARAMETERS (x64):
         // Offset 0x70 is CommandLine.Length (u16)
-        // Offset 0x72 is CommandLine.MaximumLength (u16)
         // Offset 0x78 is CommandLine.Buffer (*u16)
         let mut cmd_len: u16 = 0;
         let mut cmd_buf_ptr: usize = 0;
 
-        windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+        bytes_read = 0;
+        let len_ok = ReadProcessMemory(
             handle,
-            (process_params_ptr + 0x70) as *const c_void,
+            process_params_ptr.checked_add(0x70)? as *const c_void,
             &mut cmd_len as *mut _ as *mut c_void,
-            2,
+            std::mem::size_of::<u16>(),
             &mut bytes_read,
         );
-
-        windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
-            handle,
-            (process_params_ptr + 0x78) as *const c_void,
-            &mut cmd_buf_ptr as *mut _ as *mut c_void,
-            8,
-            &mut bytes_read,
-        );
-
-        if cmd_buf_ptr == 0 || cmd_len == 0 {
+        if len_ok == 0 || bytes_read != std::mem::size_of::<u16>() {
             return None;
         }
 
-        let num_chars = (cmd_len / 2) as usize;
-        let mut raw_buf = vec![0u16; num_chars];
+        bytes_read = 0;
+        let ptr_ok = ReadProcessMemory(
+            handle,
+            process_params_ptr.checked_add(0x78)? as *const c_void,
+            &mut cmd_buf_ptr as *mut _ as *mut c_void,
+            std::mem::size_of::<usize>(),
+            &mut bytes_read,
+        );
+        if ptr_ok == 0 || bytes_read != std::mem::size_of::<usize>() || cmd_buf_ptr == 0 {
+            return None;
+        }
 
-        let read_ok = windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+        // Prevent odd-byte heap overflow: round byte_len down to an even UTF-16 byte boundary
+        let byte_len = (cmd_len as usize) & !1;
+        if byte_len == 0 || byte_len > 128 * 1024 {
+            return None;
+        }
+
+        let num_chars = byte_len / 2;
+        let mut raw_buf = vec![0u16; num_chars];
+        bytes_read = 0;
+
+        let read_ok = ReadProcessMemory(
             handle,
             cmd_buf_ptr as *const c_void,
             raw_buf.as_mut_ptr() as *mut c_void,
-            cmd_len as usize,
+            byte_len,
             &mut bytes_read,
         );
 
-        if read_ok != 0 {
-            Some(String::from_utf16_lossy(&raw_buf))
+        if read_ok != 0 && bytes_read >= 2 {
+            let chars_read = (bytes_read / 2).min(raw_buf.len());
+            Some(String::from_utf16_lossy(&raw_buf[..chars_read]))
         } else {
             None
         }
@@ -479,8 +600,8 @@ pub fn get_process_start_time_info(handle: HANDLE) -> Option<(String, String, St
     let time_only = local_dt.format("%H:%M:%S").to_string();
     let date_and_time = local_dt.format("%Y-%m-%d %H:%M:%S").to_string();
 
-    let now_secs = chrono::Utc::now().timestamp() as u64;
-    let elapsed = if now_secs >= secs { now_secs - secs } else { 0 };
+    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    let elapsed = now_secs.saturating_sub(secs);
 
     let days = elapsed / 86400;
     let hours = (elapsed % 86400) / 3600;
@@ -521,6 +642,10 @@ pub fn scan_minecraft_instance_with_progress(
 ) {
     report.target_process = Some(mc.name.clone());
     report.target_pid = Some(mc.pid);
+    let proc_entry = format!("{} ({}, PID: {})", mc.name, mc.client_brand, mc.pid);
+    if !report.target_processes.contains(&proc_entry) {
+        report.target_processes.push(proc_entry);
+    }
 
     unsafe {
         let handle = OpenProcess(
@@ -600,11 +725,15 @@ pub fn scan_minecraft_instance_with_progress(
         // Open handles to Minecraft from external processes (OpenProcess PROCESS_VM_WRITE / OPERATION)
         check_open_handles_to_minecraft(mc.pid, report);
 
-    // 3. Inspect memory regions (Unbacked Executable Memory & RWX pages)
-        check_memory_regions(handle, report);
+    // 3. Build process virtual memory map and HotSpot CodeCache index ONCE
+        let memory_map = build_process_memory_map(handle);
+        let code_cache_bases = compute_jvm_code_cache_bases(handle, &memory_map);
+
+    // Inspect memory regions (Unbacked Executable Memory & RWX pages)
+        check_memory_regions(handle, &memory_map, &code_cache_bases, report);
 
     // 4. Inspect injected threads (Floating Threads / Unbacked Execution)
-        check_floating_threads(handle, mc.pid, report);
+        check_floating_threads(handle, mc.pid, &memory_map, &code_cache_bases, report);
 
     // 5. Inspect OpenGL pipeline hooks (wglSwapBuffers)
         check_graphics_pipeline_hooks(handle, mc.pid, report);
@@ -705,7 +834,22 @@ fn is_known_benign_mod_native(name: &str, path: &str) -> Option<&'static str> {
     None
 }
 
-/// Anti-spoofing inspection: scans an on-disk DLL file to ensure it does not contain cheat payload strings
+/// Returns true if the match at `pos..pos+needle.len()` inside `buf` is bounded by non-alphanumeric bytes
+/// on every side where `needle` starts/ends with an alphanumeric character (so short needles cannot match
+/// inside unrelated C++/Rust identifiers such as `InvalidClient` or `BuildClient`, while package prefixes
+/// like `com/dclient/` match `com/dclient/DClient`).
+fn is_dll_needle_bounded(buf: &[u8], pos: usize, needle: &[u8]) -> bool {
+    let check_before = needle.first().is_some_and(|b| b.is_ascii_alphanumeric());
+    let check_after = needle.last().is_some_and(|b| b.is_ascii_alphanumeric());
+    let before_ok = !check_before || pos == 0 || !buf[pos - 1].is_ascii_alphanumeric();
+    let after_ok = !check_after
+        || pos + needle.len() >= buf.len()
+        || !buf[pos + needle.len()].is_ascii_alphanumeric();
+    before_ok && after_ok
+}
+
+/// Anti-spoofing inspection: scans an on-disk unsigned DLL file in overlapping chunks
+/// to ensure it does not contain cheat payload strings anywhere in the binary.
 fn check_dll_for_embedded_cheat_strings(path: &Path) -> Option<String> {
     if !path.is_file() {
         return None;
@@ -714,33 +858,61 @@ fn check_dll_for_embedded_cheat_strings(path: &Path) -> Option<String> {
         Ok(f) => f,
         Err(_) => return None,
     };
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
-    let bytes_read = match file.read(&mut buf) {
-        Ok(n) => n,
-        Err(_) => return None,
-    };
-    buf.truncate(bytes_read);
 
+    // High-specificity cheat payload signatures (checked with ASCII word boundaries
+    // so generic C++/Rust SDK symbols like InvalidClient/SendClient/BuildClient never false-trigger).
     let cheat_needles: &[(&str, &str)] = &[
-        ("doomsday", "Doomsday Client"),
+        ("doomsdayclient", "Doomsday Client"),
+        ("doomsday_client", "Doomsday Client"),
         ("vapeclient", "Vape Client"),
         ("vape.gg", "Vape Client"),
         ("kura.dll", "Kura Ghost Client"),
-        ("dclient", "DClient"),
+        ("com/dclient/", "DClient (Calcium)"),
+        ("com.dclient.", "DClient (Calcium)"),
+        ("dclient.dll", "DClient (Calcium)"),
+        ("dclient.mixins.json", "DClient (Calcium)"),
         ("aimassist", "AimAssist Feature"),
         ("killaura", "KillAura Feature"),
         ("autoclicker", "AutoClicker Feature"),
         ("silent_aura", "SilentAura Feature"),
         ("reach_distance", "Reach Modifier"),
         ("unhook_jvm", "Anti-Screenshare Unhook"),
-        ("self_destruct", "Self-Destruct Routine"),
     ];
 
-    let lower_buf = buf.to_ascii_lowercase();
-    for (needle, name) in cheat_needles {
-        if memchr::memmem::find(&lower_buf, needle.as_bytes()).is_some() {
-            return Some(name.to_string());
+    const CHUNK_SIZE: usize = 1024 * 1024; // 1 MB chunks
+    const OVERLAP: usize = 64;
+    const MAX_DLL_SCAN_BYTES: usize = 64 * 1024 * 1024; // 64 MB safety cap
+
+    let mut read_buf = vec![0u8; CHUNK_SIZE];
+    let mut scan_buf = Vec::with_capacity(CHUNK_SIZE + OVERLAP);
+    let mut tail: Vec<u8> = Vec::with_capacity(OVERLAP);
+    let mut total_read = 0usize;
+
+    while total_read < MAX_DLL_SCAN_BYTES {
+        let n = match file.read(&mut read_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        total_read = total_read.saturating_add(n);
+
+        scan_buf.clear();
+        scan_buf.extend_from_slice(&tail);
+        scan_buf.extend_from_slice(&read_buf[..n]);
+        scan_buf.make_ascii_lowercase();
+
+        for (needle, name) in cheat_needles {
+            let needle_bytes = needle.as_bytes();
+            for pos in memchr::memmem::find_iter(&scan_buf, needle_bytes) {
+                if is_dll_needle_bounded(&scan_buf, pos, needle_bytes) {
+                    return Some(name.to_string());
+                }
+            }
         }
+
+        tail.clear();
+        let keep = OVERLAP.min(scan_buf.len());
+        tail.extend_from_slice(&scan_buf[scan_buf.len() - keep..]);
     }
     None
 }
@@ -804,29 +976,32 @@ fn check_loaded_modules(
                     }
                 }
 
-                // Ignore standard lwjgl/openal/jna/flatlaf/discord-rpc libraries extracted by Minecraft and Java frameworks
-                let is_mc_native = lower_path.contains("lwjgl")
-                    || lower_path.contains("openal")
-                    || lower_path.contains("glfw")
-                    || lower_path.contains("jemalloc")
-                    || lower_path.contains("jna")
-                    || lower_path.contains("flatlaf")
-                    || (lower_name == "discord-rpc.dll" && lower_path.contains("discord-rpc"))
-                    || (lower_name == "discord_game_sdk.dll" && lower_path.contains("discord"));
+                // Ignore standard lwjgl/openal/jna/flatlaf/discord-rpc libraries by filename
+                // (never by arbitrary parent directory name, which could be spoofed).
+                let is_mc_native = lower_name.starts_with("lwjgl")
+                    || lower_name.starts_with("openal")
+                    || lower_name.starts_with("glfw")
+                    || lower_name.starts_with("jemalloc")
+                    || lower_name.starts_with("jnidispatch")
+                    || lower_name.starts_with("jna")
+                    || lower_name.starts_with("flatlaf")
+                    || lower_name == "discord-rpc.dll"
+                    || lower_name == "discord_game_sdk.dll";
 
                 let is_known_benign = is_known_benign_mod_native(&mod_name, &mod_path);
 
-                // Verify Windows system directory - eliminate staging folders (Temp, Tasks, Tracing)
-                let is_windows_system = (lower_path.starts_with("c:\\windows\\system32\\")
-                    || lower_path.starts_with("c:\\windows\\syswow64\\")
-                    || lower_path.starts_with("c:\\windows\\winsxs\\")
-                    || lower_path.starts_with("c:\\windows\\systemapps\\")
-                    || lower_path.starts_with("c:\\windows\\assembly\\")
-                    || lower_path.starts_with("c:\\windows\\microsoft.net\\")
-                    || lower_path.starts_with("\\??\\c:\\windows\\system32\\"))
-                    && !lower_path.contains("\\temp\\")
-                    && !lower_path.contains("\\tasks\\")
-                    && !lower_path.contains("\\tracing\\");
+                // Verify Windows system directory using %SystemRoot% - eliminate staging folders (Temp, Tasks, Tracing)
+                let sys_root = get_system_root_lower();
+                let clean_lower_path = lower_path.strip_prefix("\\??\\").unwrap_or(&lower_path);
+                let is_windows_system = (clean_lower_path.starts_with(&format!("{}\\system32\\", sys_root))
+                    || clean_lower_path.starts_with(&format!("{}\\syswow64\\", sys_root))
+                    || clean_lower_path.starts_with(&format!("{}\\winsxs\\", sys_root))
+                    || clean_lower_path.starts_with(&format!("{}\\systemapps\\", sys_root))
+                    || clean_lower_path.starts_with(&format!("{}\\assembly\\", sys_root))
+                    || clean_lower_path.starts_with(&format!("{}\\microsoft.net\\", sys_root)))
+                    && !clean_lower_path.contains("\\temp\\")
+                    && !clean_lower_path.contains("\\tasks\\")
+                    && !clean_lower_path.contains("\\tracing\\");
 
                 let is_jre = lower_path.contains("\\bin\\")
                     && (lower_path.contains("java") || lower_path.contains("jdk") || lower_path.contains("jre") || lower_path.contains("runtime"));
@@ -845,7 +1020,8 @@ fn check_loaded_modules(
                 let in_volatile = crate::scanner::forensics::is_volatile_directory(&lower_path);
 
                 if let Some(benign_tech) = is_known_benign {
-                    // Anti-spoofing check: verify that this benign-named DLL is NOT actually a cheat payload!
+                    // Anti-spoofing check: ALWAYS scan benign-named mod DLLs for high-specificity cheat
+                    // payload signatures even if signed (prevents bypass via custom local Root CA or leaked certs).
                     if let Some(cheat_trigger) = check_dll_for_embedded_cheat_strings(path_obj) {
                         report.add(
                             ScanFinding::new(
@@ -985,169 +1161,266 @@ pub fn check_remote_memory_has_pe_artifacts(handle: HANDLE, base: usize) -> (boo
     }
 }
 
-/// Discovers all HotSpot JVM JIT CodeCache allocations (including Segmented CodeCache in Java 9-21:
-/// Non-nmethods, Profiled nmethods, and Non-profiled nmethods).
-/// HotSpot CodeCache allocations are large MEM_PRIVATE reservations (>= 2 MB, typically 5 MB - 240 MB)
-/// with execution privileges that do NOT contain PE executable headers.
-pub fn get_jvm_code_cache_allocation_bases(handle: HANDLE) -> HashSet<usize> {
-    let mut code_cache_bases = HashSet::new();
+/// Walks the process virtual address space ONCE and returns all regions sorted by BaseAddress.
+fn build_process_memory_map(handle: HANDLE) -> Vec<MEMORY_BASIC_INFORMATION> {
+    let mut regions = Vec::with_capacity(2048);
     let mut address = 0usize;
-    let mut current_alloc_base = 0usize;
-    let mut current_alloc_size = 0usize;
-    let mut current_has_exec = false;
-    let mut current_is_private = false;
+    let mbi_size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
 
     unsafe {
         let mut mbi: MEMORY_BASIC_INFORMATION = zeroed();
-        let mbi_size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
-
         while VirtualQueryEx(handle, address as *const c_void, &mut mbi, mbi_size) != 0 {
-            let alloc_base = mbi.AllocationBase as usize;
-            let is_exec = mbi.Protect == PAGE_EXECUTE
-                || mbi.Protect == PAGE_EXECUTE_READ
-                || mbi.Protect == PAGE_EXECUTE_READWRITE
-                || mbi.Protect == PAGE_EXECUTE_WRITECOPY
-                || mbi.AllocationProtect == PAGE_EXECUTE
-                || mbi.AllocationProtect == PAGE_EXECUTE_READ
-                || mbi.AllocationProtect == PAGE_EXECUTE_READWRITE
-                || mbi.AllocationProtect == PAGE_EXECUTE_WRITECOPY;
-
-            if alloc_base != current_alloc_base {
-                if current_alloc_base != 0 && current_has_exec && current_is_private && current_alloc_size >= 2 * 1024 * 1024 {
-                    let (has_mz, has_wiped_pe) = check_remote_memory_has_pe_artifacts(handle, current_alloc_base);
-                    if !has_mz && !has_wiped_pe {
-                        code_cache_bases.insert(current_alloc_base);
-                    }
-                }
-                current_alloc_base = alloc_base;
-                current_alloc_size = mbi.RegionSize;
-                current_has_exec = is_exec;
-                current_is_private = mbi.Type == MEM_PRIVATE;
-            } else {
-                current_alloc_size = current_alloc_size.saturating_add(mbi.RegionSize);
-                if is_exec {
-                    current_has_exec = true;
-                }
-            }
-
+            regions.push(mbi);
             let next_addr = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
             if next_addr <= address || next_addr == 0 {
                 break;
             }
             address = next_addr;
         }
+    }
 
-        if current_alloc_base != 0 && current_has_exec && current_is_private && current_alloc_size >= 2 * 1024 * 1024 {
-            let (has_mz, has_wiped_pe) = check_remote_memory_has_pe_artifacts(handle, current_alloc_base);
-            if !has_mz && !has_wiped_pe {
-                code_cache_bases.insert(current_alloc_base);
+    regions.sort_unstable_by_key(|r| r.BaseAddress as usize);
+    regions
+}
+
+/// O(log N) lookup of a virtual address inside a pre-built sorted process memory map.
+fn lookup_memory_region<'a>(
+    regions: &'a [MEMORY_BASIC_INFORMATION],
+    addr: usize,
+) -> Option<&'a MEMORY_BASIC_INFORMATION> {
+    let idx = regions.partition_point(|r| (r.BaseAddress as usize) <= addr);
+    if idx == 0 {
+        return None;
+    }
+    let mbi = &regions[idx - 1];
+    let base = mbi.BaseAddress as usize;
+    let end = base.saturating_add(mbi.RegionSize);
+    if addr >= base && addr < end {
+        Some(mbi)
+    } else {
+        None
+    }
+}
+
+/// Discovers all HotSpot JVM JIT CodeCache allocations from a pre-built process memory map.
+fn compute_jvm_code_cache_bases(
+    handle: HANDLE,
+    regions: &[MEMORY_BASIC_INFORMATION],
+) -> HashSet<usize> {
+    let mut code_cache_bases = HashSet::new();
+    let mut current_alloc_base = 0usize;
+    let mut current_alloc_size = 0usize;
+    let mut current_has_exec = false;
+    let mut current_is_private = false;
+
+    for mbi in regions {
+        let alloc_base = mbi.AllocationBase as usize;
+        let is_exec = is_executable_protect(mbi.Protect)
+            || is_executable_protect(mbi.AllocationProtect);
+
+        if alloc_base != current_alloc_base {
+            if current_alloc_base != 0
+                && current_has_exec
+                && current_is_private
+                && current_alloc_size >= 2 * 1024 * 1024
+            {
+                let (has_mz, has_wiped_pe) =
+                    check_remote_memory_has_pe_artifacts(handle, current_alloc_base);
+                if !has_mz && !has_wiped_pe {
+                    code_cache_bases.insert(current_alloc_base);
+                }
             }
+            current_alloc_base = alloc_base;
+            current_alloc_size = mbi.RegionSize;
+            current_has_exec = is_exec;
+            current_is_private = mbi.Type == MEM_PRIVATE;
+        } else {
+            current_alloc_size = current_alloc_size.saturating_add(mbi.RegionSize);
+            if is_exec {
+                current_has_exec = true;
+            }
+        }
+    }
+
+    if current_alloc_base != 0
+        && current_has_exec
+        && current_is_private
+        && current_alloc_size >= 2 * 1024 * 1024
+    {
+        let (has_mz, has_wiped_pe) =
+            check_remote_memory_has_pe_artifacts(handle, current_alloc_base);
+        if !has_mz && !has_wiped_pe {
+            code_cache_bases.insert(current_alloc_base);
         }
     }
 
     code_cache_bases
 }
 
-/// Scans memory for injected manual-mapped DLLs and RWX pages
-fn check_memory_regions(handle: HANDLE, report: &mut ScanReport) {
-    let mut address = 0usize;
-    let mut rwx_count = 0;
-    let mut unbacked_pe_count = 0;
-    let code_cache_bases = get_jvm_code_cache_allocation_bases(handle);
+/// Discovers all HotSpot JVM JIT CodeCache allocations (including Segmented CodeCache in Java 9-21:
+/// Non-nmethods, Profiled nmethods, and Non-profiled nmethods).
+/// HotSpot CodeCache allocations are large MEM_PRIVATE reservations (>= 2 MB, typically 5 MB - 240 MB)
+/// with execution privileges that do NOT contain PE executable headers.
+#[allow(dead_code)]
+pub fn get_jvm_code_cache_allocation_bases(handle: HANDLE) -> HashSet<usize> {
+    let regions = build_process_memory_map(handle);
+    compute_jvm_code_cache_bases(handle, &regions)
+}
 
-    unsafe {
-        let mut mbi: MEMORY_BASIC_INFORMATION = zeroed();
-        let mbi_size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+/// Scans memory for injected manual-mapped DLLs and RWX pages using the cached virtual memory map.
+fn check_memory_regions(
+    handle: HANDLE,
+    memory_map: &[MEMORY_BASIC_INFORMATION],
+    code_cache_bases: &HashSet<usize>,
+    report: &mut ScanReport,
+) {
+    let mut rwx_count = 0usize;
+    let mut unbacked_pe_count = 0usize;
+    let mut checked_alloc_bases: HashSet<usize> = HashSet::new();
 
-        // Inspect all committed executable regions
-        while VirtualQueryEx(handle, address as *const c_void, &mut mbi, mbi_size) != 0 {
-            if mbi.State == MEM_COMMIT {
-                let is_executable = mbi.Protect == PAGE_EXECUTE
-                    || mbi.Protect == PAGE_EXECUTE_READ
-                    || mbi.Protect == PAGE_EXECUTE_READWRITE;
+    for mbi in memory_map {
+        if mbi.State != MEM_COMMIT {
+            continue;
+        }
 
-                if is_executable {
-                    if mbi.Protect == PAGE_EXECUTE_READWRITE {
-                        rwx_count += 1;
-                    }
+        if is_executable_protect(mbi.Protect) {
+            if is_rwx_protect(mbi.Protect) {
+                rwx_count += 1;
+            }
 
-                    // Check for unbacked or section-mapped memory (MEM_PRIVATE or MEM_MAPPED instead of MEM_IMAGE)
-                    if mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED {
-                        let alloc_base = mbi.AllocationBase as usize;
-                        let is_in_code_cache = code_cache_bases.contains(&alloc_base);
+            // Check for unbacked or section-mapped memory (MEM_PRIVATE or MEM_MAPPED instead of MEM_IMAGE)
+            if mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED {
+                let alloc_base = mbi.AllocationBase as usize;
+                let is_in_code_cache = code_cache_bases.contains(&alloc_base);
 
-                        if !is_in_code_cache {
-                            let (has_mz_base, has_wiped_pe_base) = check_remote_memory_has_pe_artifacts(handle, alloc_base);
-                            let (has_mz_cur, has_wiped_pe_cur) = if mbi.BaseAddress as usize != alloc_base {
-                                check_remote_memory_has_pe_artifacts(handle, mbi.BaseAddress as usize)
-                            } else {
-                                (has_mz_base, has_wiped_pe_base)
-                            };
+                if !is_in_code_cache {
+                    let (has_mz_base, has_wiped_pe_base) =
+                        if checked_alloc_bases.insert(alloc_base) {
+                            check_remote_memory_has_pe_artifacts(handle, alloc_base)
+                        } else {
+                            (false, false)
+                        };
+                    let (has_mz_cur, has_wiped_pe_cur) = if mbi.BaseAddress as usize != alloc_base {
+                        check_remote_memory_has_pe_artifacts(handle, mbi.BaseAddress as usize)
+                    } else {
+                        (has_mz_base, has_wiped_pe_base)
+                    };
 
-                            let has_mz = has_mz_base || has_mz_cur;
-                            let has_wiped_pe = has_wiped_pe_base || has_wiped_pe_cur;
+                    let has_mz = has_mz_base || has_mz_cur;
+                    let has_wiped_pe = has_wiped_pe_base || has_wiped_pe_cur;
 
-                            // Detect manual-mapped PE (genuine DOS MZ header or wiped header with PE/section remnants)
-                            // Clean dynamic callback pools (e.g. LWJGL 3 libffi 64 KB trampoline closures) do NOT contain PE remnants and are not flagged as false positives.
-                            if has_mz || has_wiped_pe {
-                                unbacked_pe_count += 1;
-                                let mem_type_str = if mbi.Type == MEM_PRIVATE { "MEM_PRIVATE (Unbacked)" } else { "MEM_MAPPED (Section View)" };
-                                let (title, desc) = if has_mz {
-                                    ("Manual Mapped PE Header in javaw.exe", "Detected reflective/manual-mapped PE (DLL/EXE) residing in unbacked memory.")
+                    // Detect manual-mapped PE (genuine DOS MZ header or wiped header with PE/section remnants)
+                    // Clean dynamic callback pools (e.g. LWJGL 3 libffi 64 KB trampoline closures) do NOT contain PE remnants and are not flagged as false positives.
+                    if has_mz || has_wiped_pe {
+                        unbacked_pe_count += 1;
+                        let mem_type_str = if mbi.Type == MEM_PRIVATE {
+                            "MEM_PRIVATE (Unbacked)"
+                        } else {
+                            "MEM_MAPPED (Section View)"
+                        };
+                        let (title, desc) = if has_mz {
+                            (
+                                "Manual Mapped PE Header in javaw.exe",
+                                "Detected reflective/manual-mapped PE (DLL/EXE) residing in unbacked memory.",
+                            )
+                        } else {
+                            (
+                                "Manual Mapped PE with Wiped Header in javaw.exe",
+                                "Detected manual-mapped PE with zeroed/tampered DOS MZ header (Anti-Analysis Manual Map evasion).",
+                            )
+                        };
+
+                        report.add(
+                            ScanFinding::new(
+                                title,
+                                FindingCategory::MemoryInspection,
+                                VerdictLevel::Detection,
+                                desc,
+                            )
+                            .with_evidence("Base Address", format!("0x{:X}", mbi.BaseAddress as usize))
+                            .with_evidence("Allocation Base", format!("0x{:X}", alloc_base))
+                            .with_evidence("Region Size", format!("{} KB", mbi.RegionSize / 1024))
+                            .with_evidence("Protection", format!("0x{:X}", mbi.Protect))
+                            .with_evidence("Memory Type", mem_type_str.to_string())
+                            .with_evidence(
+                                "Header State",
+                                if has_mz {
+                                    "MZ Signature Present"
                                 } else {
-                                    ("Manual Mapped PE with Wiped Header in javaw.exe", "Detected manual-mapped PE with zeroed/tampered DOS MZ header (Anti-Analysis Manual Map evasion).")
-                                };
-
-                                report.add(
-                                    ScanFinding::new(
-                                        title,
-                                        FindingCategory::MemoryInspection,
-                                        VerdictLevel::Detection,
-                                        desc,
-                                    )
-                                    .with_evidence("Base Address", format!("0x{:X}", mbi.BaseAddress as usize))
-                                    .with_evidence("Allocation Base", format!("0x{:X}", alloc_base))
-                                    .with_evidence("Region Size", format!("{} KB", mbi.RegionSize / 1024))
-                                    .with_evidence("Protection", format!("0x{:X}", mbi.Protect))
-                                    .with_evidence("Memory Type", mem_type_str.to_string())
-                                    .with_evidence("Header State", if has_mz { "MZ Signature Present" } else if has_wiped_pe { "MZ Wiped / PE Remnants Detected" } else { "Completely Erased / Raw Shellcode" }.to_string()),
-                                );
-                            }
-                        }
+                                    "MZ Wiped / PE Remnants Detected"
+                                }
+                                .to_string(),
+                            ),
+                        );
                     }
                 }
             }
+        }
+    }
 
-            let next_addr = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
-            if next_addr <= address || next_addr == 0 {
-                break;
+    if unbacked_pe_count > 0 {
+        report.add(
+            ScanFinding::new(
+                "Manual Mapped Dynamic Library Injection (Unbacked Executable Memory)",
+                FindingCategory::MemoryInspection,
+                VerdictLevel::Detection,
+                format!(
+                    "Wykryto {} region(y/ów) pamięci unbacked zawierających manual-mapped moduły PE cheata.",
+                    unbacked_pe_count
+                ),
+            )
+            .with_evidence("Unbacked PE Regions", unbacked_pe_count.to_string()),
+        );
+    }
+
+    if rwx_count > 8 {
+        report.add(
+            ScanFinding::new(
+                "High RWX Memory Region Count",
+                FindingCategory::MinecraftRuntime,
+                VerdictLevel::Warning,
+                format!(
+                    "Proces javaw.exe posiada {} regionów RWX w pamięci prywatnej (HotSpot JIT + potential code injections).",
+                    rwx_count
+                ),
+            )
+            .with_evidence("Liczba regionów RWX", rwx_count.to_string()),
+        );
+    }
+}
+
+/// RAII guard guaranteeing `ResumeThread` is ALWAYS called even on early return or panic.
+struct ThreadSuspendGuard {
+    handle: HANDLE,
+    suspended: bool,
+}
+
+impl ThreadSuspendGuard {
+    unsafe fn suspend(handle: HANDLE) -> Option<Self> {
+        let count = unsafe { windows_sys::Win32::System::Threading::SuspendThread(handle) };
+        if count == u32::MAX {
+            None
+        } else {
+            Some(Self {
+                handle,
+                suspended: true,
+            })
+        }
+    }
+
+    fn resume_now(&mut self) {
+        if self.suspended {
+            unsafe {
+                windows_sys::Win32::System::Threading::ResumeThread(self.handle);
             }
-            address = next_addr;
+            self.suspended = false;
         }
+    }
+}
 
-        if unbacked_pe_count > 0 {
-            report.add(
-                ScanFinding::new(
-                    "Manual Mapped Dynamic Library Injection (Unbacked Executable Memory)",
-                    FindingCategory::MemoryInspection,
-                    VerdictLevel::Detection,
-                    format!("Wykryto {} region(y/ów) pamięci unbacked zawierających manual-mapped moduły PE cheata.", unbacked_pe_count),
-                )
-                .with_evidence("Unbacked PE Regions", unbacked_pe_count.to_string()),
-            );
-        }
-
-        if rwx_count > 8 {
-            report.add(
-                ScanFinding::new(
-                    "High RWX Memory Region Count",
-                    FindingCategory::MinecraftRuntime,
-                    VerdictLevel::Warning,
-                    format!("Proces javaw.exe posiada {} regionów RWX w pamięci prywatnej (HotSpot JIT + potential code injections).", rwx_count),
-                )
-                .with_evidence("Liczba regionów RWX", rwx_count.to_string()),
-            );
-        }
+impl Drop for ThreadSuspendGuard {
+    fn drop(&mut self) {
+        self.resume_now();
     }
 }
 
@@ -1155,12 +1428,23 @@ fn check_memory_regions(handle: HANDLE, report: &mut ScanReport) {
 /// i.e., threads whose start address resides in private memory (MEM_PRIVATE + EXECUTE),
 /// rather than an on-disk .dll (MEM_IMAGE). This is a universal code injection signature (Manual Map DLL / Shellcode).
 /// Also inspects active thread execution context (RIP/EIP) and walks the stack (RSP) to detect thread hijacking (SetThreadContext).
-/// Safely ignores legitimate JVM HotSpot JIT-compiled bytecode in CodeCache.
-fn check_floating_threads(handle: HANDLE, pid: u32, report: &mut ScanReport) {
-    let code_cache_bases = get_jvm_code_cache_allocation_bases(handle);
+/// Safely ignores legitimate JVM HotSpot JIT-compiled bytecode in CodeCache and LWJGL libffi trampolines.
+fn check_floating_threads(
+    handle: HANDLE,
+    pid: u32,
+    memory_map: &[MEMORY_BASIC_INFORMATION],
+    code_cache_bases: &HashSet<usize>,
+    report: &mut ScanReport,
+) {
+    let mut pe_artifact_cache: HashMap<usize, (bool, bool)> = HashMap::new();
+    let mut query_pe = |alloc_base: usize| -> (bool, bool) {
+        *pe_artifact_cache
+            .entry(alloc_base)
+            .or_insert_with(|| check_remote_memory_has_pe_artifacts(handle, alloc_base))
+    };
 
     unsafe {
-        let ntdll = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+        let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
         if ntdll.is_null() {
             return;
         }
@@ -1173,11 +1457,10 @@ fn check_floating_threads(handle: HANDLE, pid: u32, report: &mut ScanReport) {
             return_length: *mut u32,
         ) -> i32;
 
-        let proc = windows_sys::Win32::System::LibraryLoader::GetProcAddress(ntdll, b"NtQueryInformationThread\0".as_ptr());
-        if proc.is_none() {
+        let Some(proc) = GetProcAddress(ntdll, b"NtQueryInformationThread\0".as_ptr()) else {
             return;
-        }
-        let nt_query_fn: NtQueryInformationThreadFn = std::mem::transmute(proc.unwrap());
+        };
+        let nt_query_fn: NtQueryInformationThreadFn = std::mem::transmute(proc);
 
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snapshot == INVALID_HANDLE_VALUE {
@@ -1186,15 +1469,12 @@ fn check_floating_threads(handle: HANDLE, pid: u32, report: &mut ScanReport) {
 
         let mut te: THREADENTRY32 = zeroed();
         te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut stack_buf = vec![0usize; 2048];
 
         if Thread32First(snapshot, &mut te) != 0 {
             loop {
                 if te.th32OwnerProcessID == pid {
-                    let h_thread = OpenThread(
-                        THREAD_QUERY_INFORMATION,
-                        0,
-                        te.th32ThreadID,
-                    );
+                    let h_thread = OpenThread(THREAD_QUERY_INFORMATION, 0, te.th32ThreadID);
 
                     if !h_thread.is_null() {
                         let mut start_addr: usize = 0;
@@ -1209,41 +1489,41 @@ fn check_floating_threads(handle: HANDLE, pid: u32, report: &mut ScanReport) {
                         );
 
                         if status == 0 && start_addr != 0 {
-                            let mut mbi: MEMORY_BASIC_INFORMATION = zeroed();
-                            if VirtualQueryEx(
-                                handle,
-                                start_addr as *const c_void,
-                                &mut mbi,
-                                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-                            ) != 0
-                            {
+                            if let Some(mbi) = lookup_memory_region(memory_map, start_addr) {
                                 let alloc_base = mbi.AllocationBase as usize;
                                 let is_in_code_cache = code_cache_bases.contains(&alloc_base);
 
-                                let is_exec = mbi.Protect == PAGE_EXECUTE
-                                    || mbi.Protect == PAGE_EXECUTE_READ
-                                    || mbi.Protect == PAGE_EXECUTE_READWRITE
-                                    || mbi.Protect == PAGE_EXECUTE_WRITECOPY;
-
                                 if mbi.State == MEM_COMMIT
                                     && (mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED)
-                                    && is_exec
+                                    && is_executable_protect(mbi.Protect)
                                     && !is_in_code_cache
                                 {
-                                    let (has_mz, has_wiped_pe) = check_remote_memory_has_pe_artifacts(handle, alloc_base);
-                                    let is_threat = has_mz || has_wiped_pe || mbi.RegionSize <= 64 * 1024;
-                                    if is_threat {
+                                    let (has_mz, has_wiped_pe) = query_pe(alloc_base);
+                                    if has_mz || has_wiped_pe {
                                         report.add(
                                             ScanFinding::new(
                                                 "Injected Floating Thread Detected",
                                                 FindingCategory::MemoryInspection,
                                                 VerdictLevel::Detection,
-                                                "Wykryto aktywny wątek rozpoczynający się w niepodpisanej pamięci prywatnej (MEM_PRIVATE) poza HotSpot JIT CodeCache. Jest to uniwersalny dowód wstrzyknięcia cheata natywnego (Manual Map DLL / Shellcode).",
+                                                "Wykryto aktywny wątek rozpoczynający się w niepodpisanej pamięci prywatnej (MEM_PRIVATE) z artefaktami PE poza HotSpot JIT CodeCache. Jest to uniwersalny dowód wstrzyknięcia cheata natywnego (Manual Map DLL / Shellcode).",
                                             )
                                             .with_evidence("Thread ID", te.th32ThreadID.to_string())
                                             .with_evidence("Start Address", format!("0x{:X}", start_addr))
                                             .with_evidence("Memory Type", if mbi.Type == MEM_PRIVATE { "MEM_PRIVATE (Unbacked)" } else { "MEM_MAPPED" })
                                             .with_evidence("Memory Protection", format!("0x{:X}", mbi.Protect))
+                                            .with_evidence("Allocation Base", format!("0x{:X}", alloc_base)),
+                                        );
+                                    } else if mbi.RegionSize <= 64 * 1024 {
+                                        report.add(
+                                            ScanFinding::new(
+                                                "Unbacked Thread Start Address (Review Required)",
+                                                FindingCategory::MemoryInspection,
+                                                VerdictLevel::Warning,
+                                                "Wykryto wątek rozpoczynający się w małym regionie niepodpisanej pamięci prywatnej (<= 64 KB, bez nagłówka PE) poza HotSpot JIT CodeCache. Może to być shellcode lub legalna trampolina FFI/natywna – wymaga weryfikacji.",
+                                            )
+                                            .with_evidence("Thread ID", te.th32ThreadID.to_string())
+                                            .with_evidence("Start Address", format!("0x{:X}", start_addr))
+                                            .with_evidence("Region Size", format!("{} KB", mbi.RegionSize / 1024))
                                             .with_evidence("Allocation Base", format!("0x{:X}", alloc_base)),
                                         );
                                     }
@@ -1252,17 +1532,18 @@ fn check_floating_threads(handle: HANDLE, pid: u32, report: &mut ScanReport) {
                         }
 
                         // Thread Hijacking and Call Stack Walking Detection:
-                        // Inspects thread context RIP/EIP and walks stack frames (RSP) to detect return addresses
-                        // pointing into unbacked code even when the thread is sleeping in NtWaitForSingleObject!
-                        // Safely distinguishes HotSpot JIT CodeCache methods from injected manual-mapped cheat code.
+                        // Suspend ONLY long enough to capture CONTEXT and copy the stack buffer,
+                        // then resume IMMEDIATELY via RAII guard BEFORE analyzing any regions!
                         let h_thread_ctx = OpenThread(
                             0x0040 | 0x0008 | 0x0002, // THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME
                             0,
                             te.th32ThreadID,
                         );
                         if !h_thread_ctx.is_null() {
-                            let suspend_count = windows_sys::Win32::System::Threading::SuspendThread(h_thread_ctx);
-                            if suspend_count != u32::MAX {
+                            let mut captured_ip = 0usize;
+                            let mut slots_read = 0usize;
+
+                            if let Some(mut suspend_guard) = ThreadSuspendGuard::suspend(h_thread_ctx) {
                                 #[repr(C, align(16))]
                                 struct AlignedContext {
                                     ctx: windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
@@ -1270,66 +1551,26 @@ fn check_floating_threads(handle: HANDLE, pid: u32, report: &mut ScanReport) {
                                 let mut aligned: AlignedContext = zeroed();
                                 aligned.ctx.ContextFlags = 0x00100000 | 0x00000002 | 0x00000001; // CONTEXT_CONTROL | CONTEXT_INTEGER
 
-                                if windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext(h_thread_ctx, &mut aligned.ctx) != 0 {
+                                if windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext(
+                                    h_thread_ctx,
+                                    &mut aligned.ctx,
+                                ) != 0
+                                {
                                     #[cfg(target_arch = "x86_64")]
-                                    let ip = aligned.ctx.Rip as usize;
+                                    {
+                                        captured_ip = aligned.ctx.Rip as usize;
+                                    }
                                     #[cfg(not(target_arch = "x86_64"))]
-                                    let ip = aligned.ctx.Eip as usize;
+                                    {
+                                        captured_ip = aligned.ctx.Eip as usize;
+                                    }
 
                                     #[cfg(target_arch = "x86_64")]
                                     let rsp = aligned.ctx.Rsp as usize;
                                     #[cfg(not(target_arch = "x86_64"))]
                                     let rsp = aligned.ctx.Esp as usize;
 
-                                    // 1. Direct instruction pointer check:
-                                    // If executing in unbacked private memory outside HotSpot JIT CodeCache
-                                    if ip != 0 && ip != start_addr {
-                                        let mut mbi_ip: MEMORY_BASIC_INFORMATION = zeroed();
-                                        if VirtualQueryEx(
-                                            handle,
-                                            ip as *const c_void,
-                                            &mut mbi_ip,
-                                            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-                                        ) != 0 {
-                                            let alloc_base = mbi_ip.AllocationBase as usize;
-                                            let is_in_code_cache = code_cache_bases.contains(&alloc_base);
-
-                                            if !is_in_code_cache {
-                                                let is_exec = mbi_ip.Protect == PAGE_EXECUTE
-                                                    || mbi_ip.Protect == PAGE_EXECUTE_READ
-                                                    || mbi_ip.Protect == PAGE_EXECUTE_READWRITE
-                                                    || mbi_ip.Protect == PAGE_EXECUTE_WRITECOPY;
-                                                if mbi_ip.State == MEM_COMMIT
-                                                    && (mbi_ip.Type == MEM_PRIVATE || mbi_ip.Type == MEM_MAPPED)
-                                                    && is_exec
-                                                {
-                                                    let (has_mz, has_wiped_pe) = check_remote_memory_has_pe_artifacts(handle, alloc_base);
-                                                    let is_hijack = has_mz || has_wiped_pe || mbi_ip.RegionSize <= 64 * 1024;
-                                                    if is_hijack {
-                                                        report.add(
-                                                            ScanFinding::new(
-                                                                "Hijacked Thread Executing in Unbacked Memory",
-                                                                FindingCategory::MemoryInspection,
-                                                                VerdictLevel::Detection,
-                                                                "Detected active thread with hijacked execution pointer (RIP/EIP) executing in unbacked private memory outside legitimate modules and outside HotSpot JIT CodeCache. Universal signature of SetThreadContext hijacking.",
-                                                            )
-                                                            .with_evidence("Thread ID", te.th32ThreadID.to_string())
-                                                            .with_evidence("Current Instruction Pointer", format!("0x{:X}", ip))
-                                                            .with_evidence("Thread Start Address", format!("0x{:X}", start_addr))
-                                                            .with_evidence("Memory Type", if mbi_ip.Type == MEM_PRIVATE { "MEM_PRIVATE (Unbacked)" } else { "MEM_MAPPED" })
-                                                            .with_evidence("Region Size", format!("{} KB", mbi_ip.RegionSize / 1024))
-                                                            .with_evidence("Allocation Base", format!("0x{:X}", alloc_base))
-                                                            .with_evidence("Technique", "Thread Hijacking (SetThreadContext)".to_string()),
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // 2. Call Stack Walk: read active stack frames (RSP) to detect return addresses into unbacked memory outside CodeCache
                                     if rsp > 0x10000 {
-                                        let mut stack_buf = vec![0usize; 2048];
                                         let mut bytes_read = 0usize;
                                         if ReadProcessMemory(
                                             handle,
@@ -1337,61 +1578,101 @@ fn check_floating_threads(handle: HANDLE, pid: u32, report: &mut ScanReport) {
                                             stack_buf.as_mut_ptr() as *mut c_void,
                                             stack_buf.len() * std::mem::size_of::<usize>(),
                                             &mut bytes_read,
-                                        ) != 0 && bytes_read >= std::mem::size_of::<usize>() {
-                                            let slots_read = bytes_read / std::mem::size_of::<usize>();
-                                            for i in 0..slots_read {
-                                                let candidate_ptr = stack_buf[i];
-                                                if candidate_ptr > 0x10000 && candidate_ptr < 0x7FFFFFFF0000 {
-                                                    let mut mbi_stack: MEMORY_BASIC_INFORMATION = zeroed();
-                                                    if VirtualQueryEx(
-                                                        handle,
-                                                        candidate_ptr as *const c_void,
-                                                        &mut mbi_stack,
-                                                        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-                                                    ) != 0 {
-                                                        let alloc_base = mbi_stack.AllocationBase as usize;
-                                                        let is_in_code_cache = code_cache_bases.contains(&alloc_base);
+                                        ) != 0
+                                            && bytes_read >= std::mem::size_of::<usize>()
+                                        {
+                                            slots_read = (bytes_read / std::mem::size_of::<usize>()).min(stack_buf.len());
+                                        }
+                                    }
+                                }
 
-                                                        if !is_in_code_cache {
-                                                            let is_exec = mbi_stack.Protect == PAGE_EXECUTE
-                                                                || mbi_stack.Protect == PAGE_EXECUTE_READ
-                                                                || mbi_stack.Protect == PAGE_EXECUTE_READWRITE
-                                                                || mbi_stack.Protect == PAGE_EXECUTE_WRITECOPY;
+                                // Resume the Minecraft thread immediately before region analysis
+                                suspend_guard.resume_now();
+                            }
 
-                                                            if mbi_stack.State == MEM_COMMIT
-                                                                && (mbi_stack.Type == MEM_PRIVATE || mbi_stack.Type == MEM_MAPPED)
-                                                                && is_exec
-                                                            {
-                                                                let (has_mz, has_wiped_pe) = check_remote_memory_has_pe_artifacts(handle, alloc_base);
-                                                                let is_hijack = has_mz || has_wiped_pe || mbi_stack.RegionSize <= 64 * 1024;
-                                                                if is_hijack {
-                                                                    report.add(
-                                                                        ScanFinding::new(
-                                                                            "Unbacked Code Address on Thread Call Stack (Call Stack Walk Detection)",
-                                                                            FindingCategory::MemoryInspection,
-                                                                            VerdictLevel::Detection,
-                                                                            "Thread call stack walk revealed an active return address pointing into unbacked private memory outside HotSpot JIT CodeCache. Universal proof of tick-based cheat routine calling game functions.",
-                                                                        )
-                                                                        .with_evidence("Thread ID", te.th32ThreadID.to_string())
-                                                                        .with_evidence("Return Address on Stack", format!("0x{:X}", candidate_ptr))
-                                                                        .with_evidence("Stack Offset", format!("RSP + 0x{:X}", i * std::mem::size_of::<usize>()))
-                                                                        .with_evidence("Memory Type", if mbi_stack.Type == MEM_PRIVATE { "MEM_PRIVATE (Unbacked)" } else { "MEM_MAPPED" })
-                                                                        .with_evidence("Allocation Base", format!("0x{:X}", alloc_base))
-                                                                        .with_evidence("Technique", "Thread Call Stack Walking (Return Address Inspection)".to_string()),
-                                                                    );
-                                                                    break;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
+                            CloseHandle(h_thread_ctx);
+
+                            // 1. Direct instruction pointer check (post-resume, O(log N) lookup)
+                            if captured_ip != 0 && captured_ip != start_addr {
+                                if let Some(mbi_ip) = lookup_memory_region(memory_map, captured_ip) {
+                                    let alloc_base = mbi_ip.AllocationBase as usize;
+                                    let is_in_code_cache = code_cache_bases.contains(&alloc_base);
+
+                                    if !is_in_code_cache
+                                        && mbi_ip.State == MEM_COMMIT
+                                        && (mbi_ip.Type == MEM_PRIVATE || mbi_ip.Type == MEM_MAPPED)
+                                        && is_executable_protect(mbi_ip.Protect)
+                                    {
+                                        let (has_mz, has_wiped_pe) = query_pe(alloc_base);
+                                        if has_mz || has_wiped_pe {
+                                            report.add(
+                                                ScanFinding::new(
+                                                    "Hijacked Thread Executing in Unbacked Memory",
+                                                    FindingCategory::MemoryInspection,
+                                                    VerdictLevel::Detection,
+                                                    "Detected active thread with hijacked execution pointer (RIP/EIP) executing in unbacked private memory containing PE artifacts outside HotSpot JIT CodeCache. Universal signature of SetThreadContext hijacking.",
+                                                )
+                                                .with_evidence("Thread ID", te.th32ThreadID.to_string())
+                                                .with_evidence("Current Instruction Pointer", format!("0x{:X}", captured_ip))
+                                                .with_evidence("Thread Start Address", format!("0x{:X}", start_addr))
+                                                .with_evidence("Memory Type", if mbi_ip.Type == MEM_PRIVATE { "MEM_PRIVATE (Unbacked)" } else { "MEM_MAPPED" })
+                                                .with_evidence("Region Size", format!("{} KB", mbi_ip.RegionSize / 1024))
+                                                .with_evidence("Allocation Base", format!("0x{:X}", alloc_base))
+                                                .with_evidence("Technique", "Thread Hijacking (SetThreadContext)".to_string()),
+                                            );
+                                        } else if mbi_ip.RegionSize <= 64 * 1024 {
+                                            report.add(
+                                                ScanFinding::new(
+                                                    "Thread Executing in Small Unbacked Region (Review Required)",
+                                                    FindingCategory::MemoryInspection,
+                                                    VerdictLevel::Warning,
+                                                    "Active thread instruction pointer landed in a small (<= 64 KB) unbacked executable region without PE headers. Could be a legitimate LWJGL/libffi trampoline or raw shellcode.",
+                                                )
+                                                .with_evidence("Thread ID", te.th32ThreadID.to_string())
+                                                .with_evidence("Current Instruction Pointer", format!("0x{:X}", captured_ip))
+                                                .with_evidence("Region Size", format!("{} KB", mbi_ip.RegionSize / 1024))
+                                                .with_evidence("Allocation Base", format!("0x{:X}", alloc_base)),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2. Call Stack Walk (post-resume, zero VirtualQueryEx syscalls):
+                            // Require manual-mapped PE evidence on stack return addresses so legitimate
+                            // LWJGL 3 / libffi 64 KB callback trampolines never cause false positives.
+                            for i in 0..slots_read {
+                                let candidate_ptr = stack_buf[i];
+                                if candidate_ptr > 0x10000 && candidate_ptr < 0x7FFFFFFF0000 {
+                                    if let Some(mbi_stack) = lookup_memory_region(memory_map, candidate_ptr) {
+                                        let alloc_base = mbi_stack.AllocationBase as usize;
+                                        if !code_cache_bases.contains(&alloc_base)
+                                            && mbi_stack.State == MEM_COMMIT
+                                            && (mbi_stack.Type == MEM_PRIVATE || mbi_stack.Type == MEM_MAPPED)
+                                            && is_executable_protect(mbi_stack.Protect)
+                                        {
+                                            let (has_mz, has_wiped_pe) = query_pe(alloc_base);
+                                            if has_mz || has_wiped_pe {
+                                                report.add(
+                                                    ScanFinding::new(
+                                                        "Unbacked Code Address on Thread Call Stack (Call Stack Walk Detection)",
+                                                        FindingCategory::MemoryInspection,
+                                                        VerdictLevel::Detection,
+                                                        "Thread call stack walk revealed an active return address pointing into unbacked private memory with manual-mapped PE artifacts outside HotSpot JIT CodeCache. Universal proof of tick-based cheat routine calling game functions.",
+                                                    )
+                                                    .with_evidence("Thread ID", te.th32ThreadID.to_string())
+                                                    .with_evidence("Return Address on Stack", format!("0x{:X}", candidate_ptr))
+                                                    .with_evidence("Stack Offset", format!("RSP + 0x{:X}", i * std::mem::size_of::<usize>()))
+                                                    .with_evidence("Memory Type", if mbi_stack.Type == MEM_PRIVATE { "MEM_PRIVATE (Unbacked)" } else { "MEM_MAPPED" })
+                                                    .with_evidence("Allocation Base", format!("0x{:X}", alloc_base))
+                                                    .with_evidence("Technique", "Thread Call Stack Walking (Return Address Inspection)".to_string()),
+                                                );
+                                                break;
                                             }
                                         }
                                     }
                                 }
-                                windows_sys::Win32::System::Threading::ResumeThread(h_thread_ctx);
                             }
-                            CloseHandle(h_thread_ctx);
                         }
 
                         CloseHandle(h_thread);
@@ -1536,6 +1817,210 @@ pub fn get_remote_proc_address(handle: HANDLE, module_base: usize, proc_name: &s
     }
 }
 
+struct LibraryGuard(HMODULE);
+
+impl Drop for LibraryGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                FreeLibrary(self.0);
+            }
+        }
+    }
+}
+
+/// Parses a valid inline detour hook at the start of `bytes` (or immediately after
+/// a standard prologue/NOP sled) and computes its resolved target address when possible.
+/// Returns `Some(target_addr_opt)` if a valid detour opcode is present, or `None` if clean.
+unsafe fn detect_inline_detour_hook(
+    handle: HANDLE,
+    func_addr: usize,
+    bytes: &[u8],
+) -> Option<Option<usize>> {
+    if bytes.len() < 2 {
+        return None;
+    }
+
+    // Determine valid instruction boundary offset:
+    // Offset 0, after leading NOP sleds, or immediately after a standard `push rbp; mov rbp, rsp` prologue.
+    let mut pos = 0usize;
+    while pos < bytes.len() && bytes[pos] == 0x90 {
+        pos += 1;
+    }
+    if pos + 4 <= bytes.len()
+        && bytes[pos] == 0x55
+        && bytes[pos + 1] == 0x48
+        && bytes[pos + 2] == 0x89
+        && bytes[pos + 3] == 0xE5
+    {
+        pos += 4;
+        while pos < bytes.len() && bytes[pos] == 0x90 {
+            pos += 1;
+        }
+    }
+
+    let rem = &bytes[pos..];
+    if rem.len() < 2 {
+        return None;
+    }
+    let inst_addr = func_addr.wrapping_add(pos);
+
+    // 1. E9 <rel32> (JMP rel32)
+    if rem[0] == 0xE9 && rem.len() >= 5 {
+        let rel32 = i32::from_le_bytes(rem[1..5].try_into().ok()?);
+        let target = inst_addr.wrapping_add(5).wrapping_add(rel32 as isize as usize);
+        return Some(Some(target));
+    }
+
+    // 2. EB <rel8> (JMP rel8 short jump)
+    if rem[0] == 0xEB && rem.len() >= 2 {
+        let rel8 = rem[1] as i8;
+        let target = inst_addr.wrapping_add(2).wrapping_add(rel8 as isize as usize);
+        return Some(Some(target));
+    }
+
+    // 3. FF 25 <rel32> (RIP-relative indirect JMP [RIP + rel32])
+    // Commonly used by Discord, OBS, Steam, NVIDIA, RivaTuner, and MinHook/Detours.
+    if rem[0] == 0xFF && rem[1] == 0x25 && rem.len() >= 6 {
+        let rel32 = i32::from_le_bytes(rem[2..6].try_into().ok()?);
+        let ptr_addr = inst_addr.wrapping_add(6).wrapping_add(rel32 as isize as usize);
+        let mut target_val = 0u64;
+        let mut ptr_bytes_read = 0usize;
+        let ok = unsafe {
+            ReadProcessMemory(
+                handle,
+                ptr_addr as *const c_void,
+                &mut target_val as *mut u64 as *mut c_void,
+                std::mem::size_of::<u64>(),
+                &mut ptr_bytes_read,
+            )
+        };
+        if ok != 0 && ptr_bytes_read == std::mem::size_of::<u64>() && target_val != 0 {
+            return Some(Some(target_val as usize));
+        }
+        return Some(None);
+    }
+
+    // 4. 48 B8 <imm64> FF E0 (MOV RAX, imm64; JMP RAX)
+    if rem.len() >= 12
+        && rem[0] == 0x48
+        && rem[1] == 0xB8
+        && rem[10] == 0xFF
+        && rem[11] == 0xE0
+    {
+        let imm64 = u64::from_le_bytes(rem[2..10].try_into().ok()?);
+        return Some(Some(imm64 as usize));
+    }
+
+    // 5. 49 BB <imm64> [41 FF E3] (MOV R11, imm64; JMP R11)
+    if rem.len() >= 10 && rem[0] == 0x49 && rem[1] == 0xBB {
+        let imm64 = u64::from_le_bytes(rem[2..10].try_into().ok()?);
+        return Some(Some(imm64 as usize));
+    }
+
+    // 6. 68 <imm32> C3 (PUSH imm32; RET)
+    if rem.len() >= 6 && rem[0] == 0x68 && rem[5] == 0xC3 {
+        let imm32 = u32::from_le_bytes(rem[1..5].try_into().ok()?);
+        return Some(Some(imm32 as usize));
+    }
+
+    None
+}
+
+fn inspect_swap_buffers_hook(
+    handle: HANDLE,
+    remote_swap_addr: usize,
+    loaded_dll_ranges: &[(usize, usize, String, String)],
+    function_label: &str,
+    finding_title: &str,
+    finding_category: FindingCategory,
+    description_prefix: &str,
+    source_module_lower: &str,
+    report: &mut ScanReport,
+) {
+    let mut bytes = [0u8; 16];
+    let mut bytes_read = 0usize;
+
+    let read_ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            remote_swap_addr as *const c_void,
+            bytes.as_mut_ptr() as *mut c_void,
+            bytes.len(),
+            &mut bytes_read,
+        )
+    };
+
+    if read_ok == 0 || bytes_read < 2 {
+        return;
+    }
+
+    let safe_read = bytes_read.min(bytes.len());
+    let slice = &bytes[..safe_read];
+
+    let Some(target_addr) = (unsafe { detect_inline_detour_hook(handle, remote_swap_addr, slice) }) else {
+        return;
+    };
+
+    let mut is_whitelisted_target = false;
+    let mut target_module_name = "Unbacked Executable Memory (Ghost Client Payload)".to_string();
+
+    if let Some(target) = target_addr {
+        for (start, end, name, path) in loaded_dll_ranges {
+            if target >= *start && target < *end {
+                target_module_name = name.clone();
+                let lower = name.to_lowercase();
+                let lower_path = path.to_lowercase();
+
+                // Legitimate internal/Windows graphics thunks (same module or signed Windows GDI/OpenGL thunk)
+                let is_self_or_system_gdi = lower == source_module_lower
+                    || lower == "gdi32.dll"
+                    || lower == "gdi32full.dll"
+                    || lower == "win32u.dll";
+
+                let is_known_overlay = lower.contains("discordhook")
+                    || lower.contains("graphics-hook")
+                    || lower.contains("rtss")
+                    || lower.contains("gameoverlayrenderer")
+                    || lower.contains("nvspcap")
+                    || lower.contains("nvd3d")
+                    || lower.contains("overwolf")
+                    || lower.contains("medallive");
+
+                if is_self_or_system_gdi || is_known_overlay {
+                    // Require target DLL to be digitally signed and NOT located in a volatile folder
+                    let path_obj = Path::new(path);
+                    let is_signed = path_obj.is_file() && crate::scanner::forensics::is_pe_signed(path_obj);
+                    let in_volatile = crate::scanner::forensics::is_volatile_directory(&lower_path);
+                    if (is_signed || is_self_or_system_gdi) && !in_volatile {
+                        is_whitelisted_target = true;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if !is_whitelisted_target {
+        let mut finding = ScanFinding::new(
+            finding_title,
+            finding_category,
+            VerdictLevel::Detection,
+            format!("{} {}.", description_prefix, target_module_name),
+        )
+        .with_evidence("Function", function_label.to_string())
+        .with_evidence("Hook Bytes", format!("{:02X?}", slice))
+        .with_evidence("Target Destination", target_module_name)
+        .with_evidence("Hook Address", format!("0x{:X}", remote_swap_addr));
+
+        if let Some(target) = target_addr {
+            finding = finding.with_evidence("Target Address", format!("0x{:X}", target));
+        }
+
+        report.add(finding);
+    }
+}
+
 /// Checks whether wglSwapBuffers in opengl32.dll of Minecraft process was
 /// patched with a jump instruction (JMP Detour hook), characteristic of ghost clients rendering GUI/ESP.
 fn check_graphics_pipeline_hooks(handle: HANDLE, pid: u32, report: &mut ScanReport) {
@@ -1565,7 +2050,7 @@ fn check_graphics_pipeline_hooks(handle: HANDLE, pid: u32, report: &mut ScanRepo
                 let mod_path = String::from_utf16_lossy(&entry.szExePath[..path_len]);
                 let base = entry.modBaseAddr as usize;
                 let size = entry.modBaseSize as usize;
-                loaded_dll_ranges.push((base, base + size, mod_name.clone(), mod_path.clone()));
+                loaded_dll_ranges.push((base, base.saturating_add(size), mod_name.clone(), mod_path.clone()));
 
                 if mod_name.eq_ignore_ascii_case("opengl32.dll") {
                     opengl_base = Some(base);
@@ -1581,102 +2066,35 @@ fn check_graphics_pipeline_hooks(handle: HANDLE, pid: u32, report: &mut ScanRepo
         }
         CloseHandle(snapshot);
 
-        let remote_opengl = match opengl_base {
-            Some(b) => b,
-            None => return,
-        };
-
-        let remote_swap_addr = match get_remote_proc_address(handle, remote_opengl, "wglSwapBuffers") {
-            Some(addr) => addr,
-            None => {
-                let local_opengl = LoadLibraryA(b"opengl32.dll\0".as_ptr());
-                if local_opengl.is_null() {
-                    return;
-                }
-                let local_swap_proc = GetProcAddress(local_opengl, b"wglSwapBuffers\0".as_ptr());
-                if local_swap_proc.is_none() {
-                    return;
-                }
-                let offset = local_swap_proc.unwrap() as usize - local_opengl as usize;
-                remote_opengl + offset
-            }
-        };
-        let mut bytes = [0u8; 16];
-        let mut bytes_read = 0usize;
-
-        if ReadProcessMemory(
-            handle,
-            remote_swap_addr as *const c_void,
-            bytes.as_mut_ptr() as *mut c_void,
-            bytes.len(),
-            &mut bytes_read,
-        ) != 0
-            && bytes_read >= 5
-        {
-            let b0 = bytes[0];
-            let is_hooked = b0 == 0xE9
-                || b0 == 0xEB
-                || (bytes[0] == 0xFF && bytes[1] == 0x25)
-                || (bytes[0] == 0x48 && bytes[1] == 0xB8 && bytes[10] == 0xFF && bytes[11] == 0xE0)
-                || (bytes[0] == 0x49 && bytes[1] == 0xBB) // MOV R11, imm64
-                || (bytes[0] == 0x68 && bytes[5] == 0xC3) // PUSH imm32; RET
-                || bytes[..16].windows(2).any(|w| w == [0xFF, 0x25] || w == [0xFF, 0xE0] || w == [0xFF, 0xE3]); // Mid-function jump
-
-            if is_hooked {
-                let target_addr: Option<usize> = if b0 == 0xE9 {
-                    let rel32 = i32::from_le_bytes(bytes[1..5].try_into().unwrap_or([0; 4]));
-                    Some((remote_swap_addr + 5).wrapping_add(rel32 as usize))
-                } else if bytes[0] == 0x48 && bytes[1] == 0xB8 {
-                    Some(u64::from_le_bytes(bytes[2..10].try_into().unwrap_or([0; 8])) as usize)
+        if let Some(remote_opengl) = opengl_base {
+            let remote_swap_addr = get_remote_proc_address(handle, remote_opengl, "wglSwapBuffers").or_else(|| {
+                let existing = GetModuleHandleA(b"opengl32.dll\0".as_ptr());
+                let (_guard, local_opengl) = if !existing.is_null() {
+                    (None, existing)
                 } else {
-                    None
-                };
-
-                let mut is_whitelisted_overlay = false;
-                let mut target_module_name = "Unbacked Executable Memory (Ghost Client Payload)".to_string();
-
-                if let Some(target) = target_addr {
-                    for (start, end, name, path) in &loaded_dll_ranges {
-                        if target >= *start && target < *end {
-                            target_module_name = name.clone();
-                            let lower = name.to_lowercase();
-                            let lower_path = path.to_lowercase();
-                            if lower.contains("discordhook")
-                                || lower.contains("graphics-hook")
-                                || lower.contains("rtss")
-                                || lower.contains("gameoverlayrenderer")
-                                || lower.contains("nvspcap")
-                            {
-        // Require overlay to be digitally signed and NOT located in a volatile folder!
-                                let path_obj = Path::new(path);
-                                let is_signed = path_obj.is_file() && crate::scanner::forensics::is_pe_signed(path_obj);
-                                let in_volatile = crate::scanner::forensics::is_volatile_directory(&lower_path);
-                                if is_signed && !in_volatile {
-                                    is_whitelisted_overlay = true;
-                                }
-                            }
-                            break;
-                        }
+                    let loaded = LoadLibraryA(b"opengl32.dll\0".as_ptr());
+                    if loaded.is_null() {
+                        return None;
                     }
-                }
+                    (Some(LibraryGuard(loaded)), loaded)
+                };
+                let local_swap_proc = GetProcAddress(local_opengl, b"wglSwapBuffers\0".as_ptr())?;
+                let offset = (local_swap_proc as usize).checked_sub(local_opengl as usize)?;
+                remote_opengl.checked_add(offset)
+            });
 
-                if !is_whitelisted_overlay {
-                    report.add(
-                        ScanFinding::new(
-                            "Hooked OpenGL Graphics Pipeline (wglSwapBuffers Detour)",
-                            FindingCategory::MinecraftRuntime,
-                            VerdictLevel::Detection,
-                            format!(
-                                "Detected inline JMP detour hook on opengl32!wglSwapBuffers pointing to: {}. Used by Ghost Clients for visual ESP/ClickGUI rendering.",
-                                target_module_name
-                            ),
-                        )
-                        .with_evidence("Function", "opengl32.dll!wglSwapBuffers".to_string())
-                        .with_evidence("Hook Bytes", format!("{:02X?}", &bytes[..bytes_read]))
-                        .with_evidence("Target Destination", target_module_name)
-                        .with_evidence("Hook Address", format!("0x{:X}", remote_swap_addr)),
-                    );
-                }
+            if let Some(swap_addr) = remote_swap_addr {
+                inspect_swap_buffers_hook(
+                    handle,
+                    swap_addr,
+                    &loaded_dll_ranges,
+                    "opengl32.dll!wglSwapBuffers",
+                    "Hooked OpenGL Graphics Pipeline (wglSwapBuffers Detour)",
+                    FindingCategory::MinecraftRuntime,
+                    "Detected inline JMP detour hook on opengl32!wglSwapBuffers pointing to:",
+                    "opengl32.dll",
+                    report,
+                );
             }
         }
 
@@ -1684,81 +2102,17 @@ fn check_graphics_pipeline_hooks(handle: HANDLE, pid: u32, report: &mut ScanRepo
         // Safe memory-based export resolution directly from remote process (no LoadLibrary / 0xc0000428 error)
         if let Some((remote_glfw_base, _)) = glfw_info {
             if let Some(remote_swap_addr) = get_remote_proc_address(handle, remote_glfw_base, "glfwSwapBuffers") {
-                let mut bytes = [0u8; 16];
-                let mut bytes_read = 0usize;
-
-                if ReadProcessMemory(
+                inspect_swap_buffers_hook(
                     handle,
-                    remote_swap_addr as *const c_void,
-                    bytes.as_mut_ptr() as *mut c_void,
-                    bytes.len(),
-                    &mut bytes_read,
-                ) != 0 && bytes_read >= 5 {
-                    let b0 = bytes[0];
-                    let is_hooked = b0 == 0xE9
-                        || b0 == 0xEB
-                        || (bytes[0] == 0xFF && bytes[1] == 0x25)
-                        || (bytes[0] == 0x48 && bytes[1] == 0xB8 && bytes[10] == 0xFF && bytes[11] == 0xE0)
-                        || (bytes[0] == 0x49 && bytes[1] == 0xBB) // MOV R11, imm64
-                        || (bytes[0] == 0x68 && bytes[5] == 0xC3) // PUSH imm32; RET
-                        || bytes[..16].windows(2).any(|w| w == [0xFF, 0x25] || w == [0xFF, 0xE0] || w == [0xFF, 0xE3]); // Mid-function jump
-
-                    if is_hooked {
-                        let target_addr: Option<usize> = if b0 == 0xE9 {
-                            let rel32 = i32::from_le_bytes(bytes[1..5].try_into().unwrap_or([0; 4]));
-                            Some((remote_swap_addr + 5).wrapping_add(rel32 as usize))
-                        } else if bytes[0] == 0x48 && bytes[1] == 0xB8 {
-                            Some(u64::from_le_bytes(bytes[2..10].try_into().unwrap_or([0; 8])) as usize)
-                        } else {
-                            None
-                        };
-
-                        let mut is_whitelisted_overlay = false;
-                        let mut target_module_name = "Unbacked Executable Memory (Ghost Client Payload)".to_string();
-
-                        if let Some(target) = target_addr {
-                            for (start, end, name, path) in &loaded_dll_ranges {
-                                if target >= *start && target < *end {
-                                    target_module_name = name.clone();
-                                    let lower = name.to_lowercase();
-                                    let lower_path = path.to_lowercase();
-                                    if lower.contains("discordhook")
-                                        || lower.contains("graphics-hook")
-                                        || lower.contains("rtss")
-                                        || lower.contains("gameoverlayrenderer")
-                                        || lower.contains("nvspcap")
-                                    {
-                                        let path_obj = Path::new(path);
-                                        let is_signed = path_obj.is_file() && crate::scanner::forensics::is_pe_signed(path_obj);
-                                        let in_volatile = crate::scanner::forensics::is_volatile_directory(&lower_path);
-                                        if is_signed && !in_volatile {
-                                            is_whitelisted_overlay = true;
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-
-                        if !is_whitelisted_overlay {
-                            report.add(
-                                ScanFinding::new(
-                                    "Hooked GLFW Graphics Pipeline (glfwSwapBuffers Detour)",
-                                    FindingCategory::MemoryInspection,
-                                    VerdictLevel::Detection,
-                                    format!(
-                                        "Detected inline JMP detour hook on glfw3!glfwSwapBuffers pointing to: {}. Used by modern Minecraft ghost clients for ESP/ClickGUI rendering.",
-                                        target_module_name
-                                    ),
-                                )
-                                .with_evidence("Function", "glfw3.dll!glfwSwapBuffers".to_string())
-                                .with_evidence("Hook Bytes", format!("{:02X?}", &bytes[..bytes_read]))
-                                .with_evidence("Target Destination", target_module_name)
-                                .with_evidence("Hook Address", format!("0x{:X}", remote_swap_addr)),
-                            );
-                        }
-                    }
-                }
+                    remote_swap_addr,
+                    &loaded_dll_ranges,
+                    "glfw3.dll!glfwSwapBuffers",
+                    "Hooked GLFW Graphics Pipeline (glfwSwapBuffers Detour)",
+                    FindingCategory::MemoryInspection,
+                    "Detected inline JMP detour hook on glfw3!glfwSwapBuffers pointing to:",
+                    "glfw3.dll",
+                    report,
+                );
             }
         }
     }
@@ -1838,6 +2192,11 @@ fn is_whitelisted_mouse_class(cls: &str) -> bool {
         || clean == "me.decce.ixeris.mixins.MouseHandlerAccessor"
 }
 
+static CRYSTAL_MIXIN_FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+static INTERACT_MIXIN_FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+static INTERACT_ACC_FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+static MOUSE_ACC_FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+
 /// Scans memory buffer for unauthorized Mixins modifying sensitive game mechanics
 /// (np. EndCrystalItem, ClientPlayerInteractionManager, MouseHandler).
 /// Emits a Warning so screenshare inspectors can manually verify unknown mods.
@@ -1845,10 +2204,11 @@ fn check_generic_mixin_anomalies(
     slice: &[u8],
     base_addr: usize,
     report: &mut ScanReport,
-    reported_mixins: &mut std::collections::HashSet<String>,
+    reported_mixins: &mut HashSet<String>,
 ) {
     // 1. EndCrystalItemMixin (AutoCrystal) - crystal handling modification
-    let crystal_finder = memchr::memmem::Finder::new(b"EndCrystalItemMixin");
+    let crystal_finder =
+        CRYSTAL_MIXIN_FINDER.get_or_init(|| memchr::memmem::Finder::new(b"EndCrystalItemMixin"));
     for offset in crystal_finder.find_iter(slice) {
         if let Some(full_class) = extract_java_class_around(slice, offset, b"EndCrystalItemMixin".len()) {
             if !is_whitelisted_mixin_class(&full_class) && reported_mixins.insert(full_class.clone()) {
@@ -1868,7 +2228,8 @@ fn check_generic_mixin_anomalies(
     }
 
     // 2. ClientPlayerInteractionManagerMixin & Accessor (Reach, FastBreak, NoHitDelay)
-    let interact_mix_finder = memchr::memmem::Finder::new(b"ClientPlayerInteractionManagerMixin");
+    let interact_mix_finder = INTERACT_MIXIN_FINDER
+        .get_or_init(|| memchr::memmem::Finder::new(b"ClientPlayerInteractionManagerMixin"));
     for offset in interact_mix_finder.find_iter(slice) {
         if let Some(full_class) = extract_java_class_around(slice, offset, b"ClientPlayerInteractionManagerMixin".len()) {
             if !is_whitelisted_mixin_class(&full_class) && reported_mixins.insert(full_class.clone()) {
@@ -1887,7 +2248,8 @@ fn check_generic_mixin_anomalies(
         }
     }
 
-    let interact_acc_finder = memchr::memmem::Finder::new(b"ClientPlayerInteractionManagerAccessor");
+    let interact_acc_finder = INTERACT_ACC_FINDER
+        .get_or_init(|| memchr::memmem::Finder::new(b"ClientPlayerInteractionManagerAccessor"));
     for offset in interact_acc_finder.find_iter(slice) {
         if let Some(full_class) = extract_java_class_around(slice, offset, b"ClientPlayerInteractionManagerAccessor".len()) {
             if !is_whitelisted_mixin_class(&full_class) && reported_mixins.insert(full_class.clone()) {
@@ -1907,7 +2269,8 @@ fn check_generic_mixin_anomalies(
     }
 
     // 3. MouseHandlerAccessor (AutoClicker / Triggerbot)
-    let mouse_acc_finder = memchr::memmem::Finder::new(b"MouseHandlerAccessor");
+    let mouse_acc_finder =
+        MOUSE_ACC_FINDER.get_or_init(|| memchr::memmem::Finder::new(b"MouseHandlerAccessor"));
     for offset in mouse_acc_finder.find_iter(slice) {
         if let Some(full_class) = extract_java_class_around(slice, offset, b"MouseHandlerAccessor".len()) {
             if !is_whitelisted_mouse_class(&full_class) && reported_mixins.insert(full_class.clone()) {
@@ -1942,7 +2305,6 @@ fn get_builtin_cheat_patterns() -> &'static [CheatPatternRule] {
     &[
         // --- GHOST CLIENTS & INJECTORS ---
         CheatPatternRule { pattern: "doomsdayclient", name: "Doomsday Ghost Client Core", description: "Wykryto moduł główny Doomsday Client w procesie javaw.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "DoomsdayClient", name: "Doomsday Ghost Client Main", description: "Wykryto klasę rozruchową DoomsdayClient w procesie javaw.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "doomsday.rip", name: "Doomsday Client Backend", description: "Wykryto odwołania sieciowe/konfiguracyjne Doomsday.rip.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "vape.gg", name: "Vape Client Backend", description: "Wykryto domenę serwerów Vape v4/Lite w procesie javaw.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "vapeclient", name: "Vape Ghost Client", description: "Wykryto sygnaturę jądra klienta Vape.", level: VerdictLevel::Detection },
@@ -2088,7 +2450,7 @@ fn get_builtin_cheat_patterns() -> &'static [CheatPatternRule] {
         CheatPatternRule { pattern: "Ldev/lvstrng/argon/Argon;", name: "Argon / Corrupt Client Class Signature", description: "Wykryto sygnaturę typu klasy Ldev/lvstrng/argon/Argon; w pamięci JVM.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "dev/lvstrng/argon/Argon.class", name: "Argon / Corrupt Client Class File", description: "Wykryto plik klasy cheata Argon / Corrupt Client w pamięci JVM.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "dev/lvstrng/argon/module/modules/client/SelfDestruct", name: "Argon / Corrupt Client SelfDestruct Module", description: "Wykryto moduł samozniszczenia (SelfDestruct) cheata Argon / Corrupt Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Argon |", name: "Argon / Corrupt Client Watermark", description: "Wykryto ciąg znaku wodnego HUD/tytułowego cheata Argon / Corrupt Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Argon |", name: "Argon / Corrupt Client Watermark", description: "Wykryto możliwy ciąg znaku wodnego HUD/tytułowego cheata Argon / Corrupt Client (wymaga weryfikacji).", level: VerdictLevel::Warning },
         CheatPatternRule { pattern: "Corrupt Client", name: "Corrupt Client Identifier", description: "Wykryto identyfikator cheata Corrupt Client w pamięci JVM.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "CorruptClient", name: "Corrupt Client Core Class", description: "Wykryto klasę główną cheata Corrupt Client w procesie javaw.", level: VerdictLevel::Detection },
 
@@ -2137,7 +2499,7 @@ fn get_builtin_cheat_patterns() -> &'static [CheatPatternRule] {
         CheatPatternRule { pattern: "Click Open", name: "Mera Client UI Trigger", description: "Wyzwalacz interfejsu cheata Mera Client.", level: VerdictLevel::Detection },
 
         // --- GRIM CLIENT ---
-        CheatPatternRule { pattern: "sixtwo/A", name: "Grim Client Core Class", description: "Wykryto zaciemniony rdzeń cheata Grim Client (sixtwo/A).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Lsixtwo/A;", name: "Grim Client Core Class", description: "Wykryto zaciemniony rdzeń cheata Grim Client (Lsixtwo/A;).", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "sixtwo/G$rJ", name: "Grim Client Inner Class", description: "Wykryto klasę wewnętrzną cheata Grim Client (sixtwo/G$rJ).", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "ignoreItemSlowdownInAiStep", name: "Grim Client NoSlowdown Mixin", description: "Wykryto wstrzyknięty hook NoSlowdown cheata Grim Client.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "ignoreSprintHunger", name: "Grim Client KeepSprint Mixin", description: "Wykryto wstrzyknięty hook ignorowania głodu przy sprincie (Grim Client).", level: VerdictLevel::Detection },
@@ -2192,7 +2554,7 @@ fn get_builtin_cheat_patterns() -> &'static [CheatPatternRule] {
         CheatPatternRule { pattern: "Aim Assist Range", name: "Combat: Aim Assist Range Setting", description: "Wykryto parametr zasięgu Aim Assist.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "aim_assist_speed", name: "Combat: AimAssist Speed Config", description: "Wykryto parametr konfiguracyjny aim_assist_speed.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "aim_assist_fov", name: "Combat: AimAssist FOV Config", description: "Wykryto parametr konfiguracyjny aim_assist_fov.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Reach Distance", name: "Combat: Reach Distance Setting", description: "Wykryto modyfikację zasięgu uderzenia (Reach Distance).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Reach Distance", name: "Combat: Reach Distance Setting", description: "Wykryto frazę konfiguracji zasięgu uderzenia (Reach Distance) – może pochodzić z cheata lub modu PvP HUD (wymaga weryfikacji).", level: VerdictLevel::Warning },
         CheatPatternRule { pattern: "KeepSprint.class", name: "Movement: KeepSprint Class", description: "Wykryto skompilowaną klasę KeepSprint.class.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "Keep-Sprint.class", name: "Movement: Keep-Sprint Class", description: "Wykryto skompilowaną klasę Keep-Sprint.class.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "KeepSprint.java", name: "Movement: KeepSprint Source", description: "Wykryto odwołanie do pliku KeepSprint.java.", level: VerdictLevel::Detection },
@@ -2222,8 +2584,6 @@ fn get_builtin_cheat_patterns() -> &'static [CheatPatternRule] {
         CheatPatternRule { pattern: "W-Tap Mode", name: "Movement: W-Tap Mode Setting", description: "Wykryto parametr trybu modułu W-Tap.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "WTapPacket", name: "Movement: WTap Packet Hook", description: "Wykryto pakietowy mechanizm WTapPacket.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "PacketWTap", name: "Movement: PacketWTap Hook", description: "Wykryto pakietowy mechanizm PacketWTap.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/movement/AutoWTap", name: "Movement: AutoWTap Path", description: "Wykryto ścieżkę modułu AutoWTap.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/combat/AutoWTap", name: "Movement: AutoWTap Path", description: "Wykryto ścieżkę modułu AutoWTap.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "AutoBlock.class", name: "Combat: AutoBlock Class", description: "Wykryto skompilowaną klasę AutoBlock.class.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "Auto-Block.class", name: "Combat: Auto-Block Class", description: "Wykryto skompilowaną klasę Auto-Block.class.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "AutoBlock.java", name: "Combat: AutoBlock Source", description: "Wykryto plik źródłowy AutoBlock.java.", level: VerdictLevel::Detection },
@@ -2231,9 +2591,9 @@ fn get_builtin_cheat_patterns() -> &'static [CheatPatternRule] {
         CheatPatternRule { pattern: "modules/AutoBlock", name: "Combat: AutoBlock Path", description: "Wykryto ścieżkę modułu AutoBlock.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "AutoBlock Mode", name: "Combat: AutoBlock Mode Setting", description: "Wykryto parametr trybu AutoBlock.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "AutoBlock Range", name: "Combat: AutoBlock Range Setting", description: "Wykryto parametr zasięgu AutoBlock.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Velocity Horizontal", name: "Combat: Horizontal Velocity Modifier", description: "Wykryto modyfikator odrzutu poziomego gracza (Velocity).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Velocity Vertical", name: "Combat: Vertical Velocity Modifier", description: "Wykryto modyfikator odrzutu pionowego gracza (Velocity).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Reduce Knockback", name: "Combat: Anti-Knockback Setting", description: "Wykryto parametr redukcji odrzutu gracza (Anti-Knockback).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Velocity Horizontal", name: "Combat: Horizontal Velocity Modifier", description: "Wykryto frazę modyfikatora odrzutu poziomego (Velocity Horizontal) – wymaga weryfikacji pod kątem modów PvP HUD / logów.", level: VerdictLevel::Warning },
+        CheatPatternRule { pattern: "Velocity Vertical", name: "Combat: Vertical Velocity Modifier", description: "Wykryto frazę modyfikatora odrzutu pionowego (Velocity Vertical) – wymaga weryfikacji pod kątem modów PvP HUD / logów.", level: VerdictLevel::Warning },
+        CheatPatternRule { pattern: "Reduce Knockback", name: "Combat: Anti-Knockback Setting", description: "Wykryto frazę redukcji odrzutu (Reduce Knockback) – wymaga weryfikacji pod kątem czatu / opisów gry.", level: VerdictLevel::Warning },
         CheatPatternRule { pattern: "Expand Hitbox", name: "Combat: HitBox Expansion", description: "Wykryto moduł powiększania hitboxów przeciwników.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "SilentAura.class", name: "Combat: SilentAura Class", description: "Wykryto klasę SilentAura.class.", level: VerdictLevel::Detection },
         CheatPatternRule { pattern: "Silent-Aura.class", name: "Combat: Silent-Aura Class", description: "Wykryto klasę Silent-Aura.class.", level: VerdictLevel::Detection },
@@ -2354,10 +2714,24 @@ fn scan_memory_strings(
     }
 
     let patterns: Vec<&str> = all_rules.iter().map(|r| r.pattern).collect();
-    let ac = aho_corasick::AhoCorasick::builder()
+    let ac = match aho_corasick::AhoCorasick::builder()
         .ascii_case_insensitive(true)
         .build(&patterns)
-        .unwrap();
+    {
+        Ok(automaton) => automaton,
+        Err(_) => {
+            // Fallback to built-in rules only if custom rules failed automaton compilation
+            all_rules.truncate(rules.len());
+            let fallback_patterns: Vec<&str> = all_rules.iter().map(|r| r.pattern).collect();
+            match aho_corasick::AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build(&fallback_patterns)
+            {
+                Ok(automaton) => automaton,
+                Err(_) => return,
+            }
+        }
+    };
 
     let doomsday_hex_patterns: &[&[u8]] = &[
         &[0x18, 0xf9, 0x55, 0x95, 0x4e, 0xe4, 0x58, 0x64, 0x86, 0x2d, 0x32, 0x98, 0x21, 0x9e, 0x8f, 0x25, 0xb7, 0x36, 0x10, 0x05, 0x4f, 0xdd, 0xcf, 0x5c, 0x5f, 0xe8, 0xc5, 0xd4, 0xc7, 0x92, 0x33, 0x2d, 0xd3, 0x67, 0x7d, 0xb8, 0x82, 0x68, 0x38, 0x73, 0x86, 0x3c, 0x1a, 0xc2, 0x00, 0x30, 0x1b, 0x80],
@@ -2374,14 +2748,14 @@ fn scan_memory_strings(
 
     let ac_hex = aho_corasick::AhoCorasick::builder()
         .build(doomsday_hex_patterns)
-        .unwrap();
+        .ok();
 
     let aob_engine = crate::scanner::aob::AobScannerEngine::default_engine();
-    let mut reported_aob = std::collections::HashSet::new();
-    let mut reported_rules = std::collections::HashSet::new();
-    let mut reported_yara_rules = std::collections::HashSet::new();
-    let mut reported_mixins = std::collections::HashSet::new();
-    let mut doomsday_found_classes = std::collections::HashSet::new();
+    let mut reported_aob = HashSet::new();
+    let mut reported_rules = HashSet::new();
+    let mut reported_yara_rules = HashSet::new();
+    let mut reported_mixins = HashSet::new();
+    let mut doomsday_found_classes = HashSet::new();
     let mut doomsday_bytecode_detected = false;
     let mut mera_click_open_matches: Vec<usize> = Vec::new();
     let mut mera_fat_cunt_matches: Vec<usize> = Vec::new();
@@ -2395,7 +2769,7 @@ fn scan_memory_strings(
     let wide_mera_finder = memchr::memmem::Finder::new(&wide_mera_fat);
 
     let mut address = 0usize;
-const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MB chunks
+    const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MB chunks
     const OVERLAP: usize = 512;
     let mut chunk_buf = vec![0u8; CHUNK_SIZE];
     let mut total_bytes_scanned = 0usize;
@@ -2415,17 +2789,15 @@ const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MB chunks
             mbi_size,
         ) != 0
         {
-        // Scan private pages (MEM_PRIVATE) and suspicious mapped sections (MEM_MAPPED)
-            let is_candidate_page = if mbi.State == MEM_COMMIT {
+            // Scan committed readable private pages (MEM_PRIVATE) and writable/executable mapped sections (MEM_MAPPED)
+            let is_candidate_page = if mbi.State == MEM_COMMIT && is_readable_protect(mbi.Protect) {
                 if mbi.Type == MEM_PRIVATE {
-                    mbi.Protect == PAGE_READWRITE
-                        || mbi.Protect == PAGE_READONLY
-                        || mbi.Protect == PAGE_EXECUTE_READWRITE
-                        || mbi.Protect == PAGE_EXECUTE_READ
+                    true
                 } else if mbi.Type == MEM_MAPPED {
-                    mbi.Protect == PAGE_EXECUTE_READ
-                        || mbi.Protect == PAGE_EXECUTE_READWRITE
-                        || mbi.Protect == PAGE_READWRITE
+                    let base_prot = mbi.Protect & 0xFF;
+                    is_executable_protect(mbi.Protect)
+                        || base_prot == PAGE_READWRITE
+                        || base_prot == PAGE_WRITECOPY_VAL
                 } else {
                     false
                 }
@@ -2434,124 +2806,137 @@ const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MB chunks
             };
 
             if is_candidate_page {
-                let is_executable = mbi.Protect == PAGE_EXECUTE_READ || mbi.Protect == PAGE_EXECUTE_READWRITE;
+                let is_executable = is_executable_protect(mbi.Protect);
                 let mut region_offset = 0usize;
 
                 while region_offset < mbi.RegionSize {
                     let to_read = (mbi.RegionSize - region_offset).min(CHUNK_SIZE);
                     let mut bytes_read = 0usize;
-                    let target_ptr = (mbi.BaseAddress as usize + region_offset) as *const c_void;
+                    let target_ptr = (mbi.BaseAddress as usize).saturating_add(region_offset) as *const c_void;
 
-                    if windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+                    let read_ok = ReadProcessMemory(
                         handle,
                         target_ptr,
                         chunk_buf.as_mut_ptr() as *mut c_void,
                         to_read,
                         &mut bytes_read,
-                    ) != 0
-                        && bytes_read > 0
-                    {
-                        total_bytes_scanned += bytes_read;
-                        let slice = &chunk_buf[..bytes_read];
+                    );
 
-                        let current_mb = total_bytes_scanned / (1024 * 1024);
-                        if current_mb >= last_progress_mb + 50 {
-                            last_progress_mb = current_mb;
-                            on_mb(current_mb);
-                            use std::io::Write;
-                            print!("\r    [>] Skanowanie pamięci Minecraft: {} MB...", current_mb);
-                            let _ = std::io::stdout().flush();
+                    if read_ok == 0 || bytes_read == 0 {
+                        if region_offset.saturating_add(to_read) >= mbi.RegionSize {
+                            break;
+                        }
+                        region_offset = region_offset.saturating_add(to_read.saturating_sub(OVERLAP).max(4096));
+                        continue;
+                    }
+
+                    let actual_read = bytes_read.min(chunk_buf.len());
+                    total_bytes_scanned = total_bytes_scanned.saturating_add(actual_read);
+                    let slice = &chunk_buf[..actual_read];
+
+                    let current_mb = total_bytes_scanned / (1024 * 1024);
+                    if current_mb >= last_progress_mb + 50 {
+                        last_progress_mb = current_mb;
+                        on_mb(current_mb);
+                        use std::io::Write;
+                        print!("\r    [>] Skanowanie pamięci Minecraft: {} MB...", current_mb);
+                        let _ = std::io::stdout().flush();
+                    }
+
+                    let mut has_chunk_match = false;
+
+                    // 1. Blazing fast scan using Aho-Corasick automaton (> 2.0 GB/s)
+                    for mat in ac.find_iter(slice) {
+                        let rule = &all_rules[mat.pattern().as_usize()];
+
+                        // False-positive filter: eliminate AutoBlock match in Chromium / CEF (permission_autoblocking_data)
+                        if rule.pattern.eq_ignore_ascii_case("AutoBlock") {
+                            let check_start = mat.start().saturating_sub(20);
+                            let check_end = (mat.end() + 30).min(slice.len());
+                            let surrounding = String::from_utf8_lossy(&slice[check_start..check_end]).to_lowercase();
+                            if surrounding.contains("autoblocking_data")
+                                || surrounding.contains("permission")
+                                || surrounding.contains("content_setting")
+                                || surrounding.contains("chromium")
+                            {
+                                continue;
+                            }
                         }
 
-                        let mut has_chunk_match = false;
-
-            // 1. Blazing fast scan using Aho-Corasick automaton (> 2.0 GB/s)
-                        for mat in ac.find_iter(slice) {
-                            let rule = &all_rules[mat.pattern().as_usize()];
-
-                // False-positive filter: eliminate AutoBlock match in Chromium / CEF (permission_autoblocking_data)
-                            if rule.pattern.eq_ignore_ascii_case("AutoBlock") {
-                                let check_start = mat.start().saturating_sub(20);
-                                let check_end = (mat.end() + 30).min(slice.len());
+                        // False-positive filter: only suppress if within a verified launcher anticheat constant pool (e.g. Feather / Dawn)
+                        // and NEVER suppress actual cheat class names, hooks, commands, or feature configs!
+                        if rule.source.is_none() {
+                            let is_pure_jar_or_mod_name = rule.pattern.ends_with(".jar") || !rule.pattern.contains(".class");
+                            if is_pure_jar_or_mod_name {
+                                let check_start = mat.start().saturating_sub(256);
+                                let check_end = (mat.end() + 256).min(slice.len());
                                 let surrounding = String::from_utf8_lossy(&slice[check_start..check_end]).to_lowercase();
-                                if surrounding.contains("autoblocking_data") || surrounding.contains("permission") || surrounding.contains("content_setting") || surrounding.contains("chromium") {
+
+                                let in_launcher_ac = surrounding.contains("net/digitalingot/")
+                                    || surrounding.contains("digital/feather/")
+                                    || surrounding.contains("com/dawn/");
+
+                                let is_blacklist_table = surrounding.contains("blocked_mod")
+                                    || surrounding.contains("blockedmod")
+                                    || surrounding.contains("banned_mod")
+                                    || surrounding.contains("prohibited");
+
+                                if in_launcher_ac && is_blacklist_table {
                                     continue;
                                 }
                             }
-
-                // False-positive filter: only suppress if within a verified launcher anticheat constant pool (e.g. Feather / Dawn)
-                // and NEVER suppress actual cheat class names, hooks, commands, or feature configs!
-                            if rule.source.is_none() {
-                                let is_pure_jar_or_mod_name = rule.pattern.ends_with(".jar") || !rule.pattern.contains(".class");
-                                if is_pure_jar_or_mod_name {
-                                    let check_start = mat.start().saturating_sub(256);
-                                    let check_end = (mat.end() + 256).min(slice.len());
-                                    let surrounding = String::from_utf8_lossy(&slice[check_start..check_end]).to_lowercase();
-
-                                    let in_launcher_ac = surrounding.contains("net/digitalingot/")
-                                        || surrounding.contains("digital/feather/")
-                                        || surrounding.contains("com/dawn/");
-
-                                    let is_blacklist_table = surrounding.contains("blocked_mod")
-                                        || surrounding.contains("blockedmod")
-                                        || surrounding.contains("banned_mod")
-                                        || surrounding.contains("prohibited");
-
-                                    if in_launcher_ac && is_blacklist_table {
-                                        continue;
-                                    }
-                                }
-                            }
-
-                // Filter and register Mera Client signatures (requirement: all must be present to consider it Cheat)
-                            if rule.pattern.eq_ignore_ascii_case("Click Open") {
-                                has_chunk_match = true;
-                                mera_click_open_matches.push(target_ptr as usize + mat.start());
-                                continue;
-                            }
-                            if rule.pattern.eq_ignore_ascii_case("Mera Is A Fat Cunt") {
-                                has_chunk_match = true;
-                                mera_fat_cunt_matches.push(target_ptr as usize + mat.start());
-                                continue;
-                            }
-
-                            has_chunk_match = true;
-
-                // Register Doomsday classes for collective detection
-                            if rule.pattern.starts_with("net/java/") && rule.pattern.ends_with(".class") {
-                                doomsday_found_classes.insert(rule.pattern.to_string());
-                            }
-
-                            if reported_rules.insert(rule.pattern.to_string()) {
-                                let mut finding = ScanFinding::new(
-                                    format!("Wykryto sygnaturę cheata: {}", rule.name),
-                                    FindingCategory::MemoryInspection,
-                                    rule.level,
-                                    rule.description.to_string(),
-                                )
-                                .with_evidence("Adres pamięci", format!("0x{:X}", target_ptr as usize + mat.start()))
-                                .with_evidence("Moduł / Cheat", rule.name.to_string());
-
-                                if let Some(src) = rule.source {
-                                    finding = finding.with_evidence("Źródło reguły", format!("Plik użytkownika: {}", src));
-                                }
-                                report.add(finding);
-                            }
                         }
 
-            // UTF-16 scanning for Mera Client signatures (support older/mixed JVM runtimes)
-                        for offset in wide_click_finder.find_iter(slice) {
+                        // Filter and register Mera Client signatures (requirement: all must be present to consider it Cheat)
+                        if rule.pattern.eq_ignore_ascii_case("Click Open") {
                             has_chunk_match = true;
-                            mera_click_open_matches.push(target_ptr as usize + offset);
+                            mera_click_open_matches.push(target_ptr as usize + mat.start());
+                            continue;
                         }
-                        for offset in wide_mera_finder.find_iter(slice) {
+                        if rule.pattern.eq_ignore_ascii_case("Mera Is A Fat Cunt") {
                             has_chunk_match = true;
-                            mera_fat_cunt_matches.push(target_ptr as usize + offset);
+                            mera_fat_cunt_matches.push(target_ptr as usize + mat.start());
+                            continue;
                         }
 
-            // 2. Doomsday hex bytecode patterns ($h1 - $h10) using Aho-Corasick SIMD
-                        if !doomsday_bytecode_detected {
-                            if let Some(mat) = ac_hex.find(slice) {
+                        has_chunk_match = true;
+
+                        // Register Doomsday classes for collective detection
+                        if rule.pattern.starts_with("net/java/") && rule.pattern.ends_with(".class") {
+                            doomsday_found_classes.insert(rule.pattern.to_string());
+                        }
+
+                        if reported_rules.insert(rule.pattern.to_string()) {
+                            let mut finding = ScanFinding::new(
+                                format!("Wykryto sygnaturę cheata: {}", rule.name),
+                                FindingCategory::MemoryInspection,
+                                rule.level,
+                                rule.description.to_string(),
+                            )
+                            .with_evidence("Adres pamięci", format!("0x{:X}", target_ptr as usize + mat.start()))
+                            .with_evidence("Moduł / Cheat", rule.name.to_string());
+
+                            if let Some(src) = rule.source {
+                                finding = finding.with_evidence("Źródło reguły", format!("Plik użytkownika: {}", src));
+                            }
+                            report.add(finding);
+                        }
+                    }
+
+                    // UTF-16 scanning for Mera Client signatures (support older/mixed JVM runtimes)
+                    for offset in wide_click_finder.find_iter(slice) {
+                        has_chunk_match = true;
+                        mera_click_open_matches.push(target_ptr as usize + offset);
+                    }
+                    for offset in wide_mera_finder.find_iter(slice) {
+                        has_chunk_match = true;
+                        mera_fat_cunt_matches.push(target_ptr as usize + offset);
+                    }
+
+                    // 2. Doomsday hex bytecode patterns ($h1 - $h10) using Aho-Corasick SIMD (single pass)
+                    if !doomsday_bytecode_detected {
+                        if let Some(ref hex_ac) = ac_hex {
+                            if let Some(mat) = hex_ac.find(slice) {
                                 doomsday_bytecode_detected = true;
                                 has_chunk_match = true;
                                 report.add(
@@ -2566,8 +2951,10 @@ const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MB chunks
                                 );
                             }
                         }
+                    }
 
-            // 3. Scan Array of Bytes (AOB) patterns with Wildcard (??) mask support
+                    // 3. Scan Array of Bytes (AOB) wildcard patterns (skipped when empty)
+                    if !aob_engine.is_empty() {
                         for (aob_rule, offset) in aob_engine.scan_chunk(slice) {
                             has_chunk_match = true;
                             if reported_aob.insert(aob_rule.name) {
@@ -2583,43 +2970,46 @@ const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MB chunks
                                 );
                             }
                         }
+                    }
 
-            // 4. Generic Mixin target anomaly analysis (detects unknown 0-day cheats injecting into EndCrystal/InteractionManager)
-                        check_generic_mixin_anomalies(slice, target_ptr as usize, report, &mut reported_mixins);
+                    // 4. Generic Mixin target anomaly analysis (detects unknown 0-day cheats injecting into EndCrystal/InteractionManager)
+                    check_generic_mixin_anomalies(slice, target_ptr as usize, report, &mut reported_mixins);
 
-            // 5. Scan using YARA engine (on suspicious chunks, executable pages, or when custom YARA rules are loaded)
-                        if has_chunk_match || is_executable || yara_engine.custom_rules_count > 0 {
-                            if let Some(ref mut scanner) = yara_scanner {
-                                if let Ok(scan_results) = scanner.scan(slice) {
-                                    for yara_rule in scan_results.matching_rules() {
-                                        let rule_name = yara_rule.identifier().to_string();
-                                        if reported_yara_rules.insert(rule_name.clone()) {
-                                            let mut finding = ScanFinding::new(
-                                                format!("Detekcja sygnatury YARA: {}", rule_name),
-                                                FindingCategory::MemoryInspection,
-                                                VerdictLevel::Detection,
-                                                "Pamięć procesu Minecrafta spełniła kryteria zaawansowanej analizy behawioralnej i sygnaturowej.",
-                                            )
-                                            .with_evidence("Adres pamięci", format!("0x{:X}", target_ptr as usize))
-                                            .with_evidence("Reguła YARA", rule_name.clone());
+                    // 5. Scan using YARA engine (on suspicious chunks, executable pages, or when custom YARA rules are loaded)
+                    if has_chunk_match || is_executable || yara_engine.custom_rules_count > 0 {
+                        if let Some(ref mut scanner) = yara_scanner {
+                            for m in crate::scanner::yara_engine::YaraScannerEngine::scan_slice(scanner, slice) {
+                                let dedup_key = format!("{}:{}", m.namespace, m.rule_name);
+                                if reported_yara_rules.insert(dedup_key) {
+                                    let desc = m.description.unwrap_or_else(|| {
+                                        "Pamięć procesu Minecrafta spełniła kryteria zaawansowanej analizy behawioralnej i sygnaturowej.".to_string()
+                                    });
+                                    let mut finding = ScanFinding::new(
+                                        format!("Detekcja sygnatury YARA: {}", m.rule_name),
+                                        FindingCategory::MemoryInspection,
+                                        m.level,
+                                        desc,
+                                    )
+                                    .with_evidence("Adres pamięci", format!("0x{:X}", target_ptr as usize))
+                                    .with_evidence("Reguła YARA", m.rule_name.clone());
 
-                                            if yara_rule.namespace() == "custom" {
-                                                finding = finding.with_evidence("Źródło reguły", "Własna reguła YARA (folder /rules/)".to_string());
-                                            } else {
-                                                finding = finding.with_evidence("Kwalifikacja", "Heurystyka sygnaturowa JVM".to_string());
-                                            }
-                                            report.add(finding);
-                                        }
+                                    if m.is_custom {
+                                        finding = finding.with_evidence("Źródło reguły", "Własna reguła YARA (folder /rules/)".to_string());
+                                    } else {
+                                        finding = finding.with_evidence("Kwalifikacja", "Heurystyka sygnaturowa JVM".to_string());
                                     }
+                                    report.add(finding);
                                 }
                             }
                         }
                     }
 
-                    if to_read < CHUNK_SIZE {
+                    // Advance based on actual bytes_read (handles partial reads safely without skipping data)
+                    if region_offset.saturating_add(actual_read) >= mbi.RegionSize {
                         break;
                     }
-                    region_offset += CHUNK_SIZE - OVERLAP;
+                    let step = actual_read.saturating_sub(OVERLAP).max(1);
+                    region_offset = region_offset.saturating_add(step);
                 }
             }
 
@@ -2712,8 +3102,9 @@ pub fn evaluate_mera_client_signatures(
 
 
 fn truncate_string(s: &str, max_len: usize) -> String {
-    if s.len() > max_len {
-        format!("{}...", &s[..max_len])
+    if s.chars().count() > max_len {
+        let truncated: String = s.chars().take(max_len).collect();
+        format!("{}...", truncated)
     } else {
         s.to_string()
     }
@@ -2824,8 +3215,8 @@ pub fn check_cheat_filesystem_artifacts(report: &mut ScanReport) {
             );
         }
 
-        // 7. Argon / Corrupt Client
-        for name in &["argon", "Argon", "corrupt", "Corrupt"] {
+        // 7. Argon / Corrupt Client (Windows paths are case-insensitive; check once per name)
+        for name in &["argon", "corrupt"] {
             let direct_dir = mc_dir.join(name);
             let config_dir = mc_dir.join("config").join(name);
             for p in &[direct_dir, config_dir] {
@@ -2847,16 +3238,17 @@ pub fn check_cheat_filesystem_artifacts(report: &mut ScanReport) {
 
 /// Checks Java execution directories and .minecraft directory for DLL Search Order Hijacking techniques
 pub fn check_java_dll_hijacking(mc: &MinecraftProcess, report: &mut ScanReport) {
+    let sys_root = get_system_root_lower();
     if !mc.path.is_empty() {
         if let Some(exe_dir) = std::path::Path::new(&mc.path).parent() {
             let lower_dir = exe_dir.to_string_lossy().to_lowercase();
-    // Critical safeguard: never check Windows system directories
-            if !lower_dir.starts_with("c:\\windows") && !lower_dir.contains("\\system32") && !lower_dir.contains("\\syswow64") {
+            // Critical safeguard: never check Windows system directories
+            if !lower_dir.starts_with(&sys_root) && !lower_dir.contains("\\system32") && !lower_dir.contains("\\syswow64") {
                 check_dir_for_proxy_dlls(exe_dir, report, "katalogu binarnym Javy (obok javaw.exe)");
                 if exe_dir.file_name().and_then(|n| n.to_str()) == Some("bin") {
                     if let Some(parent_dir) = exe_dir.parent() {
                         let lower_parent = parent_dir.to_string_lossy().to_lowercase();
-                        if !lower_parent.starts_with("c:\\windows") && !lower_parent.contains("\\system32") && !lower_parent.contains("\\syswow64") {
+                        if !lower_parent.starts_with(&sys_root) && !lower_parent.contains("\\system32") && !lower_parent.contains("\\syswow64") {
                             check_dir_for_proxy_dlls(parent_dir, report, "katalogu nadrzędnym JRE/JDK");
                         }
                     }
@@ -2883,9 +3275,11 @@ pub fn check_minecraft_proxy_dlls(report: &mut ScanReport) {
 }
 
 fn check_dir_for_proxy_dlls(dir: &std::path::Path, report: &mut ScanReport, context_desc: &str) {
+    let sys_root_raw = get_system_root();
+    let sys_root_lower = sys_root_raw.to_lowercase();
     let lower_dir = dir.to_string_lossy().to_lowercase();
     // No Windows system directory should ever be checked for proxy DLLs
-    if lower_dir.starts_with("c:\\windows") || lower_dir.contains("\\system32") || lower_dir.contains("\\syswow64") || lower_dir.contains("\\winsxs") {
+    if lower_dir.starts_with(&sys_root_lower) || lower_dir.contains("\\system32") || lower_dir.contains("\\syswow64") || lower_dir.contains("\\winsxs") {
         return;
     }
 
@@ -2915,7 +3309,7 @@ fn check_dir_for_proxy_dlls(dir: &std::path::Path, report: &mut ScanReport, cont
     for &dll in SUSPICIOUS_SYSTEM_DLLS {
         let candidate = dir.join(dll);
         if candidate.is_file() {
-        // If the file has a valid Authenticode digital signature, it is not a crafted cheat proxy DLL
+            // If the file has a valid Authenticode digital signature, it is not a crafted cheat proxy DLL
             if crate::scanner::forensics::is_pe_signed(&candidate) {
                 continue;
             }
@@ -2934,7 +3328,7 @@ fn check_dir_for_proxy_dlls(dir: &std::path::Path, report: &mut ScanReport, cont
                 )
                 .with_evidence("Rogue DLL Path", candidate.to_string_lossy().to_string())
                 .with_evidence("Target Hijack DLL", dll.to_string())
-                .with_evidence("Legitimate Location", format!("C:\\Windows\\System32\\{}", dll))
+                .with_evidence("Legitimate Location", format!("{}\\System32\\{}", sys_root_raw, dll))
                 .with_evidence("Context", context_desc.to_string()),
             );
         }
@@ -2975,7 +3369,7 @@ fn check_dynamic_java_agent_artifacts(mc_pid: u32, report: &mut ScanReport) {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         candidate_dirs.push(PathBuf::from(local).join("Temp"));
     }
-    candidate_dirs.push(PathBuf::from("C:\\Windows\\Temp"));
+    candidate_dirs.push(PathBuf::from(get_system_root()).join("Temp"));
     candidate_dirs.push(std::env::temp_dir());
 
     candidate_dirs.sort();
@@ -3033,6 +3427,47 @@ type NtQuerySystemInformationFn = unsafe extern "system" fn(
     return_length: *mut u32,
 ) -> i32;
 
+struct CachedOwnerHandles {
+    handles: HashMap<u32, Option<HANDLE>>,
+}
+
+impl CachedOwnerHandles {
+    fn new() -> Self {
+        Self {
+            handles: HashMap::new(),
+        }
+    }
+
+    unsafe fn get_or_open(&mut self, pid: u32) -> Option<HANDLE> {
+        *self.handles.entry(pid).or_insert_with(|| {
+            let h = unsafe {
+                OpenProcess(
+                    0x0040 /* PROCESS_DUP_HANDLE */ | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                None
+            } else {
+                Some(h)
+            }
+        })
+    }
+}
+
+impl Drop for CachedOwnerHandles {
+    fn drop(&mut self) {
+        for h_opt in self.handles.values() {
+            if let Some(h) = h_opt {
+                unsafe {
+                    CloseHandle(*h);
+                }
+            }
+        }
+    }
+}
+
 /// Scans open process handles in the system using NtQuerySystemInformation(64) and detects
 /// external, unknown processes holding handles with memory write / manipulation permissions (PROCESS_VM_WRITE / OPERATION)
 /// directed straight to the Minecraft instance (e.g. external ghost cheats, read/write memory injection).
@@ -3049,35 +3484,58 @@ fn check_open_handles_to_minecraft(mc_pid: u32, report: &mut ScanReport) {
             None => return,
         };
 
-        let mut buf_size: usize = 2 * 1024 * 1024; // 2MB start
-        let mut buffer: Vec<u8> = vec![0u8; buf_size];
+        let current_pid = GetCurrentProcessId();
+        // Open a temporary self-process handle so we can discover the exact `Process`
+        // `object_type_index` directly from the handle table snapshot in O(N) once.
+        let probe_process_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, current_pid);
+
+        let mut buf_bytes: usize = 2 * 1024 * 1024; // 2 MB start (8-byte aligned via Vec<usize>)
+        let mut buffer: Vec<usize> = vec![0usize; buf_bytes.div_ceil(std::mem::size_of::<usize>())];
         let mut ret_len: u32 = 0;
 
+        let mut query_ok = false;
         loop {
+            let actual_bytes = buffer.len() * std::mem::size_of::<usize>();
             let status = nt_query_sys_info(
                 SYSTEM_EXTENDED_HANDLE_INFORMATION,
                 buffer.as_mut_ptr() as *mut c_void,
-                buf_size as u32,
+                actual_bytes as u32,
                 &mut ret_len,
             );
 
             if status == 0 {
+                query_ok = true;
                 break;
             }
 
             if status == STATUS_INFO_LENGTH_MISMATCH {
-                buf_size = (ret_len as usize + 64 * 1024).max(buf_size * 2);
-                if buf_size > 64 * 1024 * 1024 {
-        // Safeguard against excessive memory allocation
-                    return;
+                buf_bytes = (ret_len as usize + 64 * 1024).max(actual_bytes * 2);
+                if buf_bytes > 64 * 1024 * 1024 {
+                    // Safeguard against excessive memory allocation
+                    break;
                 }
-                buffer.resize(buf_size, 0);
+                buffer.resize(buf_bytes.div_ceil(std::mem::size_of::<usize>()), 0);
             } else {
-                return;
+                break;
             }
         }
 
-        if buffer.len() < std::mem::size_of::<SYSTEM_HANDLE_INFORMATION_EX>() {
+        let probe_handle_val = if !probe_process_handle.is_null()
+            && probe_process_handle != INVALID_HANDLE_VALUE
+        {
+            let val = probe_process_handle as usize;
+            CloseHandle(probe_process_handle);
+            Some(val)
+        } else {
+            None
+        };
+
+        if !query_ok {
+            return;
+        }
+
+        let actual_buf_bytes = buffer.len() * std::mem::size_of::<usize>();
+        if actual_buf_bytes < std::mem::size_of::<SYSTEM_HANDLE_INFORMATION_EX>() {
             return;
         }
 
@@ -3086,27 +3544,55 @@ fn check_open_handles_to_minecraft(mc_pid: u32, report: &mut ScanReport) {
         let entries_offset = std::mem::size_of::<usize>() * 2;
         let entry_size = std::mem::size_of::<SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX>();
 
-        if buffer.len() < entries_offset + count * entry_size {
+        let Some(needed_bytes) = count
+            .checked_mul(entry_size)
+            .and_then(|n| entries_offset.checked_add(n))
+        else {
+            return;
+        };
+        if needed_bytes > actual_buf_bytes {
             return;
         }
 
-        let entries_ptr = buffer.as_ptr().add(entries_offset) as *const SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX;
+        let entries_ptr = (buffer.as_ptr() as *const u8).add(entries_offset)
+            as *const SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX;
         let entries = std::slice::from_raw_parts(entries_ptr, count);
 
-        let current_pid = GetCurrentProcessId();
+        // Identify the OS-specific `Process` object_type_index once so all non-process handles
+        // (files, events, threads, registry keys, etc.) are skipped immediately without syscalls.
+        let process_type_index: Option<u16> = probe_handle_val.and_then(|probe_val| {
+            entries
+                .iter()
+                .find(|e| e.unique_process_id == current_pid as usize && e.handle_value == probe_val)
+                .map(|e| e.object_type_index)
+        });
+
         let mc_parent_pid = get_parent_process_id(mc_pid);
-        let mut reported_pids = std::collections::HashSet::new();
+        let sys_root_lower = get_system_root_lower();
+        let system32_prefix = format!("{}\\system32\\", sys_root_lower);
+        let explorer_path_expected = format!("{}\\explorer.exe", sys_root_lower);
+        let mut reported_pids = HashSet::new();
+        let mut owner_handles = CachedOwnerHandles::new();
 
         for entry in entries {
+            if let Some(proc_type) = process_type_index {
+                if entry.object_type_index != proc_type {
+                    continue;
+                }
+            }
+
             let owner_pid = entry.unique_process_id as u32;
             if owner_pid == mc_pid || owner_pid == current_pid || owner_pid <= 4 {
                 continue;
             }
 
-        // Check for process memory write permissions (PROCESS_VM_WRITE = 0x0020),
-        // memory operations (PROCESS_VM_OPERATION = 0x0008), full access, OR memory read (PROCESS_VM_READ = 0x0010)
+            // Check for process memory write permissions (PROCESS_VM_WRITE = 0x0020),
+            // memory operations (PROCESS_VM_OPERATION = 0x0008), full access, OR memory read (PROCESS_VM_READ = 0x0010)
             let access = entry.granted_access;
-            let has_write_access = (access & 0x0020 != 0) || (access & 0x0008 != 0) || (access == 0x001F0FFF) || (access == 0x1FFFFF);
+            let has_write_access = (access & 0x0020 != 0)
+                || (access & 0x0008 != 0)
+                || (access == 0x001F0FFF)
+                || (access == 0x1FFFFF);
             let has_read_access = access & 0x0010 != 0;
             if !has_write_access && !has_read_access {
                 continue;
@@ -3116,11 +3602,10 @@ fn check_open_handles_to_minecraft(mc_pid: u32, report: &mut ScanReport) {
                 continue;
             }
 
-        // Open the handle-holding process to duplicate handle and verify its target
-            let h_owner = OpenProcess(0x0040 /* PROCESS_DUP_HANDLE */ | 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, owner_pid);
-            if h_owner.is_null() {
+            // Reuse cached owner process handle (closed automatically on exit via Drop)
+            let Some(h_owner) = owner_handles.get_or_open(owner_pid) else {
                 continue;
-            }
+            };
 
             let mut dup_h: HANDLE = std::ptr::null_mut();
             let dup_ok = DuplicateHandle(
@@ -3143,8 +3628,8 @@ fn check_open_handles_to_minecraft(mc_pid: u32, report: &mut ScanReport) {
                     let lower_name = owner_name.to_lowercase();
                     let lower_path = owner_path.to_lowercase();
 
-        // Security verification of process holding memory write handle (PROCESS_VM_WRITE):
-        // 1. Genuine Windows system processes (must reside in C:\Windows\System32 or C:\Windows)
+                    // Security verification of process holding memory write handle (PROCESS_VM_WRITE):
+                    // 1. Genuine Windows system processes (must reside in %SystemRoot%\System32 or %SystemRoot%)
                     let is_system_proc = (lower_name == "csrss.exe"
                         || lower_name == "lsass.exe"
                         || lower_name == "services.exe"
@@ -3154,8 +3639,8 @@ fn check_open_handles_to_minecraft(mc_pid: u32, report: &mut ScanReport) {
                         || lower_name == "taskmgr.exe"
                         || lower_name == "audiodg.exe"
                         || lower_name == "msmpeng.exe")
-                        && (lower_path.starts_with("c:\\windows\\system32\\")
-                            || lower_path == "c:\\windows\\explorer.exe"
+                        && (lower_path.starts_with(&system32_prefix)
+                            || lower_path == explorer_path_expected
                             || lower_path.contains("\\windows defender\\"));
 
         // 2. Is the process located in a volatile directory (Desktop, Downloads, Temp)?
@@ -3267,8 +3752,6 @@ fn check_open_handles_to_minecraft(mc_pid: u32, report: &mut ScanReport) {
                     }
                 }
             }
-
-            CloseHandle(h_owner);
         }
     }
 }
@@ -3590,10 +4073,13 @@ mod tests {
         let _ = std::fs::create_dir_all(&temp_dir);
 
         let clean_c2me = temp_dir.join("clean_c2me.dll");
-        let _ = std::fs::write(&clean_c2me, b"Standard legitimate math chunk optimization bytecode");
+        let _ = std::fs::write(
+            &clean_c2me,
+            b"Standard legitimate math chunk optimization InvalidClient SendClient BuildClient AddClient StdClient conway_doomsday_rule",
+        );
         let clean_check = check_dll_for_embedded_cheat_strings(&clean_c2me);
         println!("[10] Anti-spoofing on legitimate clean C2ME DLL -> result: {:?} (Clean)", clean_check);
-        assert!(clean_check.is_none());
+        assert!(clean_check.is_none(), "C++/Rust symbols like InvalidClient/BuildClient must not trigger DClient FP");
 
         let fake_c2me = temp_dir.join("fake_c2me.dll");
         let _ = std::fs::write(&fake_c2me, b"Fake header ... killaura and aimassist ... fake footer");
@@ -3601,8 +4087,16 @@ mod tests {
         println!("[11] Anti-spoofing on SPOOFED C2ME DLL (contains cheat strings) -> DETECTED TRIGGER: {:?}", trigger);
         assert!(trigger.is_some(), "Spoofed DLL containing cheat strings must be detected!");
 
+        let fake_dclient = temp_dir.join("fake_tokenizers.dll");
+        let _ = std::fs::write(&fake_dclient, b"MZ\0\0...com/dclient/DClient\0");
+        assert!(
+            check_dll_for_embedded_cheat_strings(&fake_dclient).is_some(),
+            "Spoofed DLL containing com/dclient/ must still be detected!"
+        );
+
         let _ = std::fs::remove_file(&clean_c2me);
         let _ = std::fs::remove_file(&fake_c2me);
+        let _ = std::fs::remove_file(&fake_dclient);
         let _ = std::fs::remove_dir(&temp_dir);
         println!("=== [TEST] Benign Mod Natives & Anti-Spoofing Passed Successfully! ===\n");
     }
@@ -3848,5 +4342,72 @@ mod tests {
             cheat_code_cache = true;
         }
         assert!(!cheat_code_cache, "Cheat manual-mapped DLL must NEVER qualify as HotSpot CodeCache!");
+    }
+
+    #[test]
+    fn test_truncate_string_utf8_safe() {
+        let polish = "C:\\Users\\ŻółćŁódźŚwiętokrzyska\\AppData\\javaw.exe";
+        let truncated = truncate_string(polish, 14);
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncated.chars().count(), 17);
+    }
+
+    #[test]
+    fn test_memory_protection_helpers() {
+        assert!(is_readable_protect(PAGE_READONLY));
+        assert!(is_readable_protect(PAGE_READWRITE));
+        assert!(is_readable_protect(PAGE_WRITECOPY_VAL));
+        assert!(is_readable_protect(PAGE_EXECUTE_WRITECOPY));
+        assert!(!is_readable_protect(PAGE_READWRITE | PAGE_GUARD_VAL));
+        assert!(!is_readable_protect(PAGE_NOACCESS_VAL));
+
+        assert!(is_executable_protect(PAGE_EXECUTE_READ));
+        assert!(is_executable_protect(PAGE_EXECUTE_READWRITE));
+        assert!(is_executable_protect(PAGE_EXECUTE_WRITECOPY));
+        assert!(!is_executable_protect(PAGE_EXECUTE_READ | PAGE_GUARD_VAL));
+        assert!(!is_executable_protect(PAGE_READWRITE));
+
+        assert!(is_rwx_protect(PAGE_EXECUTE_READWRITE));
+        assert!(!is_rwx_protect(PAGE_EXECUTE_READWRITE | PAGE_GUARD_VAL));
+    }
+
+    #[test]
+    fn test_detect_inline_detour_hook_accuracy() {
+        unsafe {
+            let current = GetCurrentProcess();
+
+            // 1. FF 25 [00 00 00 00] <8-byte target> (RIP-relative inline indirect jump)
+            let expected_target: u64 = 0x0000_7FF8_1234_5678;
+            let mut ff25_stub = [0u8; 16];
+            ff25_stub[0] = 0xFF;
+            ff25_stub[1] = 0x25;
+            // rel32 = 0 => pointer resides at ff25_stub.as_ptr() + 6
+            ff25_stub[6..14].copy_from_slice(&expected_target.to_le_bytes());
+            let resolved = detect_inline_detour_hook(current, ff25_stub.as_ptr() as usize, &ff25_stub);
+            assert_eq!(resolved, Some(Some(expected_target as usize)));
+
+            // 2. 49 BB <imm64> 41 FF E3 (MOV R11, imm64; JMP R11)
+            let mut r11_stub = [0u8; 16];
+            r11_stub[0] = 0x49;
+            r11_stub[1] = 0xBB;
+            r11_stub[2..10].copy_from_slice(&expected_target.to_le_bytes());
+            r11_stub[10..13].copy_from_slice(&[0x41, 0xFF, 0xE3]);
+            assert_eq!(
+                detect_inline_detour_hook(current, r11_stub.as_ptr() as usize, &r11_stub),
+                Some(Some(expected_target as usize))
+            );
+
+            // 3. Normal function bytes containing accidental 0xFF 0xE0 inside an immediate operand must NOT false-flag
+            let benign_fn = [
+                0x48, 0x89, 0x5C, 0x24, 0x08, // mov [rsp+8], rbx
+                0x48, 0x83, 0xEC, 0x20,       // sub rsp, 0x20
+                0xB8, 0xFF, 0xE0, 0x00, 0x00, // mov eax, 0x0000E0FF
+                0xC3, 0x90,
+            ];
+            assert_eq!(
+                detect_inline_detour_hook(current, benign_fn.as_ptr() as usize, &benign_fn),
+                None
+            );
+        }
     }
 }

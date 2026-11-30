@@ -1,7 +1,13 @@
 use crate::report::{FindingCategory, ScanFinding, ScanReport, VerdictLevel};
+use std::collections::HashSet;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_READ,
+    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_USERS,
+    KEY_READ, REG_BINARY,
 };
+
+const ERROR_SUCCESS: u32 = 0;
+const ERROR_MORE_DATA: u32 = 234;
+const ERROR_NO_MORE_ITEMS: u32 = 259;
 
 /// Decodes ROT-13 encoded string (used by Windows UserAssist)
 pub fn decode_rot13(s: &str) -> String {
@@ -15,45 +21,94 @@ pub fn decode_rot13(s: &str) -> String {
 }
 
 pub fn scan_userassist(report: &mut ScanReport) {
-    let base_key: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist\0"
-        .encode_utf16()
-        .collect();
+    let mut reported_paths = HashSet::new();
+
+    // 1. Scan current user hive (HKCU)
+    scan_userassist_root(
+        HKEY_CURRENT_USER,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist",
+        &mut reported_paths,
+        report,
+    );
+
+    // 2. Scan all loaded user SIDs under HKEY_USERS (covers UAC-elevated admin vs standard user sessions)
+    unsafe {
+        let mut sid_index = 0u32;
+        let mut sid_name = [0u16; 256];
+        loop {
+            let mut sid_len = sid_name.len() as u32;
+            let ret = RegEnumKeyExW(
+                HKEY_USERS,
+                sid_index,
+                sid_name.as_mut_ptr(),
+                &mut sid_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if ret == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            sid_index += 1;
+            if ret != ERROR_SUCCESS {
+                continue;
+            }
+
+            let sid_str = String::from_utf16_lossy(&sid_name[..sid_len as usize]);
+            let sid_lower = sid_str.to_lowercase();
+            if sid_lower.ends_with("_classes") {
+                continue;
+            }
+
+            let subpath = format!(
+                "{}\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist",
+                sid_str
+            );
+            scan_userassist_root(HKEY_USERS, &subpath, &mut reported_paths, report);
+        }
+    }
+}
+
+fn scan_userassist_root(
+    hive: HKEY,
+    subpath: &str,
+    reported_paths: &mut HashSet<String>,
+    report: &mut ScanReport,
+) {
+    let base_key: Vec<u16> = format!("{}\0", subpath).encode_utf16().collect();
 
     unsafe {
         let mut h_base = std::ptr::null_mut();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            base_key.as_ptr(),
-            0,
-            KEY_READ,
-            &mut h_base,
-        ) != 0
-        {
+        if RegOpenKeyExW(hive, base_key.as_ptr(), 0, KEY_READ, &mut h_base) != ERROR_SUCCESS {
             return;
         }
 
         let mut guid_index = 0u32;
         let mut guid_name = [0u16; 128];
-        let mut guid_len = 128u32;
 
-        let mut reported_paths = std::collections::HashSet::new();
-
-        while RegEnumKeyExW(
-            h_base,
-            guid_index,
-            guid_name.as_mut_ptr(),
-            &mut guid_len,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        ) == 0
-        {
-            let guid_str = String::from_utf16_lossy(&guid_name[..guid_len as usize]);
-            scan_userassist_guid(h_base, &guid_str, &mut reported_paths, report);
-
+        loop {
+            let mut guid_len = guid_name.len() as u32;
+            let ret = RegEnumKeyExW(
+                h_base,
+                guid_index,
+                guid_name.as_mut_ptr(),
+                &mut guid_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if ret == ERROR_NO_MORE_ITEMS {
+                break;
+            }
             guid_index += 1;
-            guid_len = 128;
+            if ret != ERROR_SUCCESS {
+                continue;
+            }
+
+            let guid_str = String::from_utf16_lossy(&guid_name[..guid_len as usize]);
+            scan_userassist_guid(h_base, &guid_str, reported_paths, report);
         }
 
         RegCloseKey(h_base);
@@ -61,9 +116,9 @@ pub fn scan_userassist(report: &mut ScanReport) {
 }
 
 unsafe fn scan_userassist_guid(
-    h_base: windows_sys::Win32::System::Registry::HKEY,
+    h_base: HKEY,
     guid: &str,
-    reported_paths: &mut std::collections::HashSet<String>,
+    reported_paths: &mut HashSet<String>,
     report: &mut ScanReport,
 ) {
     let count_subpath: Vec<u16> = format!("{}\\{}\0", guid, "Count")
@@ -78,17 +133,15 @@ unsafe fn scan_userassist_guid(
             0,
             KEY_READ,
             &mut h_count,
-        ) != 0
+        ) != ERROR_SUCCESS
         {
             return;
         }
 
         let mut val_index = 0u32;
-        let mut val_name = [0u16; 1024];
-        let mut val_len = 1024u32;
+        let mut val_name = vec![0u16; 1024];
+        let mut val_data = vec![0u8; 2048];
         let mut val_type = 0u32;
-        let mut val_data = [0u8; 256];
-        let mut val_data_len = 256u32;
 
         let suspicious_triggers = [
             "vape", "drip", "ravenbplus", "raven_b", "ravenclient", "slinky", "kura", "autoclicker",
@@ -102,19 +155,61 @@ unsafe fn scan_userassist_guid(
             "meraclient", "mera_client", "mera-client",
         ];
 
-        while RegEnumValueW(
-            h_count,
-            val_index,
-            val_name.as_mut_ptr(),
-            &mut val_len,
-            std::ptr::null_mut(),
-            &mut val_type,
-            val_data.as_mut_ptr(),
-            &mut val_data_len,
-        ) == 0
-        {
+        loop {
+            let mut val_len = val_name.len() as u32;
+            let mut val_data_len = val_data.len() as u32;
+
+            let ret = RegEnumValueW(
+                h_count,
+                val_index,
+                val_name.as_mut_ptr(),
+                &mut val_len,
+                std::ptr::null_mut(),
+                &mut val_type,
+                val_data.as_mut_ptr(),
+                &mut val_data_len,
+            );
+
+            if ret == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+
+            if ret == ERROR_MORE_DATA {
+                // Resize buffer and retry the SAME val_index so large entries like UEME_CTLSESSION (~1612B) never abort enumeration
+                let mut resized = false;
+                if (val_data_len as usize) > val_data.len() && (val_data_len as usize) <= 1024 * 1024 {
+                    val_data.resize(val_data_len as usize, 0);
+                    resized = true;
+                }
+                if !resized && val_name.len() < 32768 {
+                    val_name.resize(val_name.len() * 2, 0);
+                    resized = true;
+                }
+                if resized {
+                    continue;
+                }
+                val_index += 1;
+                continue;
+            }
+
+            if ret != ERROR_SUCCESS {
+                break;
+            }
+
+            val_index += 1;
+
+            if val_type != REG_BINARY {
+                continue;
+            }
+
             let raw_name = String::from_utf16_lossy(&val_name[..val_len as usize]);
             let decoded_name = decode_rot13(&raw_name);
+            if decoded_name.eq_ignore_ascii_case("UEME_CTLSESSION")
+                || decoded_name.eq_ignore_ascii_case("UEME_CTLUSER")
+            {
+                continue;
+            }
+
             let normalized = super::normalize_device_path(&decoded_name);
             let norm_lower = normalized.to_lowercase();
 
@@ -124,27 +219,28 @@ unsafe fn scan_userassist_guid(
                 || norm_lower.ends_with(".bat")
                 || norm_lower.ends_with(".cmd");
 
-        // Skip trusted processes and anticheats
+            // Skip trusted processes and anticheats
             if !super::is_whitelisted_executable(&norm_lower) {
-                // Parsowanie struktury UserAssist:
-        // Offset 4..8: Run count (u32)
-                let run_count = if val_data_len >= 8 {
+                let data_len = (val_data_len as usize).min(val_data.len());
+                // UserAssist binary structure:
+                // Offset 4..8: Run count (u32)
+                let run_count = if data_len >= 8 {
                     u32::from_le_bytes(val_data[4..8].try_into().unwrap_or([0; 4]))
                 } else {
                     0
                 };
 
-                // Offset 60..68: Czas ostatniego uruchomienia (FILETIME u64)
-                let (last_run, in_current_session) = if val_data_len >= 68 {
+                // Offset 60..68: Last execution timestamp (FILETIME u64)
+                let (last_run, in_current_session) = if data_len >= 68 {
                     let ft = u64::from_le_bytes(val_data[60..68].try_into().unwrap_or([0; 8]));
                     (super::format_filetime(ft), super::was_executed_in_current_session(ft))
                 } else {
                     (None, false)
                 };
 
-        // 1. Check for system process masquerading (ONLY in current system session)
+                // 1. Check for system process masquerading (ONLY in current system session)
                 if let Some(fake_name) = super::is_fake_system_executable(&normalized) {
-                    if in_current_session && reported_paths.insert(normalized.clone()) {
+                    if in_current_session && reported_paths.insert(norm_lower.clone()) {
                         let mut finding = ScanFinding::new(
                             "Masqueraded System Process in Current Session (UserAssist)",
                             FindingCategory::WindowsForensics,
@@ -162,15 +258,15 @@ unsafe fn scan_userassist_guid(
 
                         report.add(finding);
                     }
-                    val_index += 1;
-                    val_len = 1024;
-                    val_data_len = 256;
                     continue;
                 }
 
-        // 2. Check cheat keywords (ONLY in current system session)
+                // 2. Check cheat keywords (ONLY in current system session)
                 let mut matched_trigger = false;
                 for trigger in &suspicious_triggers {
+                    if *trigger == "cheat" && norm_lower.contains("anti") {
+                        continue;
+                    }
                     if super::is_cheat_keyword_match(&norm_lower, trigger) {
                         // Ignore historical executions from before PC reboot
                         if !in_current_session {
@@ -178,7 +274,7 @@ unsafe fn scan_userassist_guid(
                             break;
                         }
 
-                        if reported_paths.insert(normalized.clone()) {
+                        if reported_paths.insert(norm_lower.clone()) {
                             let title = "Active Cheat Execution in Current Session (UserAssist)";
                             let verdict = VerdictLevel::Detection;
                             let scope_desc = "Bieżąca sesja systemu (uruchomiony PO starcie PC)";
@@ -190,6 +286,7 @@ unsafe fn scan_userassist_guid(
                                 format!("UserAssist history records GUI execution of: {}", normalized),
                             )
                             .with_evidence("Program Path", normalized.clone())
+                            .with_evidence("Matched Keyword", trigger.to_string())
                             .with_evidence("Session Scope", scope_desc.to_string())
                             .with_evidence("Run Count", format!("{}x", run_count));
 
@@ -204,11 +301,11 @@ unsafe fn scan_userassist_guid(
                     }
                 }
 
-        // 3. Check volatile directories (Downloads, Temp, Desktop) - ONLY IN CURRENT SYSTEM SESSION!
+                // 3. Check volatile directories (Downloads, Temp, Desktop) - ONLY IN CURRENT SYSTEM SESSION!
                 if !matched_trigger && in_current_session && is_exec && super::is_volatile_directory(&normalized) {
                     let file_path = std::path::Path::new(&normalized);
                     if !file_path.exists() {
-                        if reported_paths.insert(normalized.clone()) {
+                        if reported_paths.insert(norm_lower.clone()) {
                             let mut finding = ScanFinding::new(
                                 "Deleted Executable Record in UserAssist (Potential Self-Destruct)",
                                 FindingCategory::WindowsForensics,
@@ -228,7 +325,7 @@ unsafe fn scan_userassist_guid(
                         }
                     } else if norm_lower.ends_with(".exe") || norm_lower.ends_with(".dll") {
                         if !super::is_pe_signed(file_path) {
-                            if reported_paths.insert(normalized.clone()) {
+                            if reported_paths.insert(norm_lower.clone()) {
                                 let mut finding = ScanFinding::new(
                                     "Unsigned Executable Run in Current Session (UserAssist)",
                                     FindingCategory::WindowsForensics,
@@ -250,10 +347,6 @@ unsafe fn scan_userassist_guid(
                     }
                 }
             }
-
-            val_index += 1;
-            val_len = 1024;
-            val_data_len = 256;
         }
 
         RegCloseKey(h_count);

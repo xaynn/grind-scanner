@@ -2,6 +2,35 @@ use crate::report::{FindingCategory, ScanFinding, ScanReport, VerdictLevel};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use windows_sys::Win32::System::Diagnostics::Debug::{SetThreadErrorMode, SEM_FAILCRITICALERRORS};
+
+const MAX_RECYCLE_I_FILE_BYTES: u64 = 64 * 1024;
+
+struct ThreadErrorModeGuard {
+    old_mode: u32,
+    active: bool,
+}
+
+impl ThreadErrorModeGuard {
+    fn suppress_critical_errors() -> Self {
+        let mut old_mode = 0u32;
+        let ok = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut old_mode) != 0 };
+        Self {
+            old_mode,
+            active: ok,
+        }
+    }
+}
+
+impl Drop for ThreadErrorModeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                SetThreadErrorMode(self.old_mode, std::ptr::null_mut());
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct RecycleBinRecord {
@@ -13,17 +42,20 @@ pub struct RecycleBinRecord {
     pub in_current_session: bool,
 }
 
-/// Skanuje foldery Kosza systemowego ($Recycle.Bin) na wszystkich dyskach (C:-Z:)
+/// Skanuje foldery Kosza systemowego ($Recycle.Bin) na wszystkich dyskach (A:-Z:)
 /// to detect deleted cheat executables, cleaners, and destructive scripts.
 pub fn scan_recycle_bin(report: &mut ScanReport) {
     let mut scanned_records = Vec::new();
 
-    // Check drive letters from C to Z
-    for drive_letter in b'C'..=b'Z' {
-        let recycle_root = format!("{}:\\$Recycle.Bin", drive_letter as char);
-        let path = Path::new(&recycle_root);
-        if path.is_dir() {
-            scan_drive_recycle_bin(path, &mut scanned_records);
+    {
+        let _err_mode_guard = ThreadErrorModeGuard::suppress_critical_errors();
+        // Check all drive letters from A to Z
+        for drive_letter in b'A'..=b'Z' {
+            let recycle_root = format!("{}:\\$Recycle.Bin", drive_letter as char);
+            let path = Path::new(&recycle_root);
+            if path.is_dir() {
+                scan_drive_recycle_bin(path, &mut scanned_records);
+            }
         }
     }
 
@@ -53,14 +85,14 @@ pub fn scan_recycle_bin(report: &mut ScanReport) {
             .unwrap_or("")
             .to_lowercase();
 
-            // 1. Check if file is in the trusted list
+        // 1. Check if file is in the trusted list
         if super::is_whitelisted_executable(&norm_path) {
             continue;
         }
 
-            // 2. Check for system process masquerading (e.g. deleted svchost.exe from Desktop/Downloads)
+        // 2. Check for system process masquerading (e.g. deleted svchost.exe from Desktop/Downloads)
         if let Some(fake_name) = super::is_fake_system_executable(&rec.original_path) {
-            if reported_paths.insert(rec.original_path.clone()) {
+            if reported_paths.insert(norm_path.clone()) {
                 let del_time = super::format_filetime(rec.deletion_filetime)
                     .unwrap_or_else(|| "Nieznany".to_string());
 
@@ -79,7 +111,10 @@ pub fn scan_recycle_bin(report: &mut ScanReport) {
                 .with_evidence("Sesja usunięcia", "Bieżąca sesja (PO starcie PC)".to_string());
 
                 if rec.r_file_exists {
-                    finding = finding.with_evidence("Payload ($R)", "Zachowany w Koszu (dostępny do analizy)".to_string());
+                    finding = finding.with_evidence(
+                        "Payload ($R)",
+                        "Zachowany w Koszu (dostępny do analizy)".to_string(),
+                    );
                 }
 
                 report.add(finding);
@@ -87,22 +122,32 @@ pub fn scan_recycle_bin(report: &mut ScanReport) {
             }
         }
 
-            // 3. Check cheat and cleaner keywords
+        // 3. Check cheat and cleaner keywords (with "cheat" vs "anti" guard)
         let mut matched_trigger = None;
         for trigger in &suspicious_keywords {
-            if super::is_cheat_keyword_match(&norm_path, trigger) || super::is_cheat_keyword_match(&file_name, trigger) {
+            if *trigger == "cheat" && norm_path.contains("anti") {
+                continue;
+            }
+            if super::is_cheat_keyword_match(&norm_path, trigger)
+                || super::is_cheat_keyword_match(&file_name, trigger)
+            {
                 matched_trigger = Some(*trigger);
                 break;
             }
         }
 
-            // 4. Check suspicious deletions of scripts (.bat, .ps1) or mods (.jar) from Minecraft folders
+        // 4. Check suspicious deletions of scripts (.bat, .ps1) or mods (.jar) from Minecraft folders
         let is_mc_mod = norm_path.contains(".minecraft\\mods") && norm_path.ends_with(".jar");
-        let is_cleaner_script = (norm_path.ends_with(".bat") || norm_path.ends_with(".ps1") || norm_path.ends_with(".cmd"))
-            && (norm_path.contains("clean") || norm_path.contains("wipe") || norm_path.contains("destruct") || norm_path.contains("bypass"));
+        let is_cleaner_script = (norm_path.ends_with(".bat")
+            || norm_path.ends_with(".ps1")
+            || norm_path.ends_with(".cmd"))
+            && (norm_path.contains("clean")
+                || norm_path.contains("wipe")
+                || norm_path.contains("destruct")
+                || norm_path.contains("bypass"));
 
         if let Some(trigger) = matched_trigger {
-            if reported_paths.insert(rec.original_path.clone()) {
+            if reported_paths.insert(norm_path.clone()) {
                 let del_time = super::format_filetime(rec.deletion_filetime)
                     .unwrap_or_else(|| "Nieznany".to_string());
 
@@ -117,7 +162,10 @@ pub fn scan_recycle_bin(report: &mut ScanReport) {
                 )
                 .with_evidence("Oryginalna ścieżka", rec.original_path.clone())
                 .with_evidence("Czas usunięcia do Kosza", del_time)
-                .with_evidence("Sesja usunięcia", "Bieżąca sesja (usunięty PO starcie PC tuż przed screensharem)".to_string())
+                .with_evidence(
+                    "Sesja usunięcia",
+                    "Bieżąca sesja (usunięty PO starcie PC tuż przed screensharem)".to_string(),
+                )
                 .with_evidence("Rozmiar pliku", format!("{} bajtów", rec.original_size))
                 .with_evidence("Metadane indexu", rec.i_file_path.to_string_lossy().to_string())
                 .with_evidence("Matched Keyword", trigger.to_string());
@@ -131,7 +179,7 @@ pub fn scan_recycle_bin(report: &mut ScanReport) {
 
                 report.add(finding);
             }
-        } else if (is_mc_mod || is_cleaner_script) && reported_paths.insert(rec.original_path.clone()) {
+        } else if (is_mc_mod || is_cleaner_script) && reported_paths.insert(norm_path.clone()) {
             let del_time = super::format_filetime(rec.deletion_filetime)
                 .unwrap_or_else(|| "Nieznany".to_string());
 
@@ -153,7 +201,8 @@ pub fn scan_recycle_bin(report: &mut ScanReport) {
                     "Modyfikacja Minecraft (.jar) usunięta z folderu mods"
                 } else {
                     "Podejrzany skrypt czyszczący / wsadowy (.bat / .ps1)"
-                }.to_string(),
+                }
+                .to_string(),
             );
 
             if rec.r_file_exists {
@@ -178,8 +227,8 @@ fn scan_drive_recycle_bin(drive_recycle: &Path, records: &mut Vec<RecycleBinReco
         }
 
         let sid_name = sid_entry.file_name().to_string_lossy().to_string();
-        // Scan user folders only (S-1-5-21-...)
-        if !sid_name.starts_with("S-1-5-") {
+        // Scan local/AD user SIDs (S-1-5-21-...) and Entra ID / Azure AD user SIDs (S-1-12-1-...)
+        if !sid_name.starts_with("S-1-5-21-") && !sid_name.starts_with("S-1-12-1-") {
             continue;
         }
 
@@ -191,8 +240,8 @@ fn scan_drive_recycle_bin(drive_recycle: &Path, records: &mut Vec<RecycleBinReco
         for file_entry in files.flatten() {
             let file_name = file_entry.file_name().to_string_lossy().to_string();
 
-            // We are looking for $I index files
-            if file_name.starts_with("$I") {
+            // Case-insensitive $I index file prefix check
+            if file_name.to_ascii_lowercase().starts_with("$i") {
                 let i_path = file_entry.path();
                 if let Some(record) = parse_recycle_i_file(&i_path) {
                     records.push(record);
@@ -202,11 +251,11 @@ fn scan_drive_recycle_bin(drive_recycle: &Path, records: &mut Vec<RecycleBinReco
     }
 }
 
-/// Parses binary header of a Windows Recycle Bin $I index file
+/// Parses binary header of a Windows Recycle Bin $I index file (bounded to 64 KB)
 pub fn parse_recycle_i_file(path: &Path) -> Option<RecycleBinRecord> {
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
+    file.take(MAX_RECYCLE_I_FILE_BYTES).read_to_end(&mut buf).ok()?;
 
     if buf.len() < 24 {
         return None;
@@ -217,7 +266,7 @@ pub fn parse_recycle_i_file(path: &Path) -> Option<RecycleBinRecord> {
     let deletion_filetime = u64::from_le_bytes(buf[16..24].try_into().ok()?);
 
     let original_path = match version {
-    // Windows Vista / 7 / 8 / early 10: version 1, fixed-length UTF-16 path 260 chars (520 bytes) from offset 24
+        // Windows Vista / 7 / 8 / early 10: version 1, fixed-length UTF-16 path 260 chars (520 bytes) from offset 24
         1 => {
             if buf.len() < 26 {
                 return None;
@@ -230,7 +279,7 @@ pub fn parse_recycle_i_file(path: &Path) -> Option<RecycleBinRecord> {
                 .collect();
             String::from_utf16(&u16_chars).ok()?
         }
-    // Windows 10 (1703+) / Windows 11: version 2, u32 path length at offset 24, followed by UTF-16 string at offset 28
+        // Windows 10 (1703+) / Windows 11: version 2, u32 path length at offset 24, followed by UTF-16 string at offset 28
         2 => {
             if buf.len() < 28 {
                 return None;
@@ -248,15 +297,19 @@ pub fn parse_recycle_i_file(path: &Path) -> Option<RecycleBinRecord> {
                 .collect();
             String::from_utf16(&u16_chars).ok()?
         }
-    // Fallback for non-standard or newer headers: search for drive letter (e.g. C:\ in UTF-16)
+        // Fallback for non-standard or newer headers: search for drive letter (e.g. C:\ in UTF-16)
         _ => {
-            if buf.len() < 28 {
+            if buf.len() < 30 {
                 return None;
             }
             let mut found_str = None;
-            for offset in (24..buf.len().saturating_sub(6)).step_by(2) {
-        // Check if this is ":\" in UTF-16 (0x3A, 0x00, 0x5C, 0x00)
-                if buf[offset + 2] == 0x3A && buf[offset + 3] == 0x00 && buf[offset + 4] == 0x5C && buf[offset + 5] == 0x00 {
+            for offset in (24..=buf.len().saturating_sub(6)).step_by(2) {
+                // Check if this is ":\" in UTF-16 (0x3A, 0x00, 0x5C, 0x00)
+                if buf[offset + 2] == 0x3A
+                    && buf[offset + 3] == 0x00
+                    && buf[offset + 4] == 0x5C
+                    && buf[offset + 5] == 0x00
+                {
                     let start = offset;
                     let u16_chars: Vec<u16> = buf[start..]
                         .chunks_exact(2)
@@ -277,12 +330,12 @@ pub fn parse_recycle_i_file(path: &Path) -> Option<RecycleBinRecord> {
 
     let in_current_session = super::was_executed_in_current_session(deletion_filetime);
 
-    // Check if the $R payload file still exists in the same folder
+    // Check if the $R payload file or directory still exists in the same folder
     let i_file_name = path.file_name()?.to_string_lossy();
-    let r_file_exists = if i_file_name.starts_with("$I") {
+    let r_file_exists = if i_file_name.to_ascii_lowercase().starts_with("$i") {
         let r_file_name = format!("$R{}", &i_file_name[2..]);
         let r_path = path.with_file_name(r_file_name);
-        r_path.is_file()
+        r_path.exists()
     } else {
         false
     };
@@ -331,5 +384,32 @@ mod tests {
         assert_eq!(parsed.deletion_filetime, 133000000000000000u64);
 
         let _ = fs::remove_file(&temp_i_path);
+    }
+
+    #[test]
+    fn test_parse_recycle_i_lowercase_prefix_and_dir_r_payload() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        buf.extend_from_slice(&4096u64.to_le_bytes());
+        buf.extend_from_slice(&133000000000000000u64.to_le_bytes());
+        let path_str = "C:\\Users\\Player\\Desktop\\VapeFolder\0";
+        let u16_vec: Vec<u16> = path_str.encode_utf16().collect();
+        buf.extend_from_slice(&(u16_vec.len() as u32).to_le_bytes());
+        for ch in u16_vec {
+            buf.extend_from_slice(&ch.to_le_bytes());
+        }
+
+        let temp_dir = std::env::temp_dir().join("grind_recycle_test_dir");
+        let _ = fs::create_dir_all(&temp_dir);
+        let temp_i = temp_dir.join("$ilower99");
+        let temp_r = temp_dir.join("$Rlower99");
+        fs::write(&temp_i, &buf).unwrap();
+        let _ = fs::create_dir_all(&temp_r);
+
+        let parsed = parse_recycle_i_file(&temp_i).expect("Failed to parse lowercase $i");
+        assert!(parsed.r_file_exists, "Deleted $R directory should be detected via exists()");
+
+        let _ = fs::remove_file(&temp_i);
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
