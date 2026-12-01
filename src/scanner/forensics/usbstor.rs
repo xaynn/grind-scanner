@@ -308,7 +308,7 @@ unsafe fn query_last_removal_filetime(h_dev: HKEY, inst_name: &str) -> Option<u6
     }
 }
 
-/// Skanuje klucz rejestru HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR
+/// Scans the HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR registry key
 /// to detect USB mass storage devices (flash drives, external drives).
 fn scan_usbstor_registry(report: &mut ScanReport) {
     let usbstor_root: Vec<u16> = "SYSTEM\\CurrentControlSet\\Enum\\USBSTOR\0"
@@ -375,7 +375,7 @@ unsafe fn scan_usbstor_device(h_root: HKEY, device_key: &str, report: &mut ScanR
 
             let in_session = was_executed_in_current_session(ft_raw);
             let time_str =
-                format_filetime(ft_raw).unwrap_or_else(|| "Brak znacznika czasu".to_string());
+                format_filetime(ft_raw).unwrap_or_else(|| "No timestamp".to_string());
 
             let pnp_id = format!("USBSTOR\\{}\\{}", device_key, serial);
             let pnp_status = query_device_pnp_status(&pnp_id);
@@ -402,29 +402,29 @@ unsafe fn scan_usbstor_device(h_root: HKEY, device_key: &str, report: &mut ScanR
                             verdict,
                             if corroborated_removal {
                                 format!(
-                                    "Wykryto zewnętrzną pamięć masową USB ({}), dla której właściwości PnP potwierdziły odłączenie w bieżącej sesji systemu Windows (CM_PROB_PHANTOM 45). Jest to silny wskaźnik ukrywania cheatów na pendrive.",
+                                    "External USB mass storage device ({}) confirmed disconnected during the current Windows session via PnP properties (CM_PROB_PHANTOM 45). Strong indicator of hiding cheats on a removable flash drive.",
                                     friendly_name
                                 )
                             } else {
                                 format!(
-                                    "Wykryto odłączoną pamięć masową USB ({}, CM_PROB_PHANTOM 45) z aktualizacją znacznika LastWriteTime klucza USBSTOR w bieżącej sesji. Wymaga ręcznej weryfikacji (znacznik LastWriteTime może też zostać zaktualizowany przez Windows PnP).",
+                                    "Disconnected USB mass storage device ({}, CM_PROB_PHANTOM 45) with a USBSTOR registry key LastWriteTime updated in the current session. Manual verification required (LastWriteTime may also be updated by Windows PnP).",
                                     friendly_name
                                 )
                             },
                         )
-                        .with_evidence("Urządzenie USB", friendly_name.clone())
+                        .with_evidence("USB Device", friendly_name.clone())
                         .with_evidence(
-                            "Status sprzętowy PnP",
-                            "ODŁĄCZONE (Brak urządzenia w porcie USB / Kod stanu: CM_PROB_PHANTOM 45)".to_string(),
+                            "PnP Hardware Status",
+                            "DISCONNECTED (Device not present in USB port / Status code: CM_PROB_PHANTOM 45)".to_string(),
                         )
-                        .with_evidence("Identyfikator sprzętowy PnP", pnp_id.clone())
-                        .with_evidence("Numer seryjny / Instancja", serial.clone())
-                        .with_evidence("Czas ostatniej aktywności / modyfikacji rejestru", time_str.clone());
+                        .with_evidence("PnP Hardware ID", pnp_id.clone())
+                        .with_evidence("Serial / Instance ID", serial.clone())
+                        .with_evidence("Last Activity / Registry Modified", time_str.clone());
 
                         if let Some(rem_ft) = removal_ft {
                             if let Some(rem_str) = format_filetime(rem_ft) {
                                 finding = finding.with_evidence(
-                                    "Potwierdzony czas odłączenia (DEVPKEY_Device_LastRemovalDate)",
+                                    "Confirmed Removal Time (DEVPKEY_Device_LastRemovalDate)",
                                     rem_str,
                                 );
                             }
@@ -441,18 +441,18 @@ unsafe fn scan_usbstor_device(h_root: HKEY, device_key: &str, report: &mut ScanR
                                     FindingCategory::TamperingAndAntiForensics,
                                     VerdictLevel::Warning,
                                     format!(
-                                        "Wykryto zewnętrzną pamięć USB ({}), która jest OBECNIE PODŁĄCZONA do komputera i była aktywna w bieżącej sesji systemu Windows.",
+                                        "External USB storage device ({}) is CURRENTLY CONNECTED to the system and was active during the current Windows session.",
                                         friendly_name
                                     ),
                                 )
-                                .with_evidence("Urządzenie USB", friendly_name.clone())
+                                .with_evidence("USB Device", friendly_name.clone())
                                 .with_evidence(
-                                    "Status sprzętowy PnP",
-                                    "PODŁĄCZONE (Wpięte w port USB, aktywne w systemie Windows)".to_string(),
+                                    "PnP Hardware Status",
+                                    "CONNECTED (Plugged into USB port, active in Windows)".to_string(),
                                 )
-                                .with_evidence("Identyfikator sprzętowy PnP", pnp_id.clone())
-                                .with_evidence("Numer seryjny / Instancja", serial.clone())
-                                .with_evidence("Czas ostatniej aktywności / modyfikacji rejestru", time_str.clone()),
+                                .with_evidence("PnP Hardware ID", pnp_id.clone())
+                                .with_evidence("Serial / Instance ID", serial.clone())
+                                .with_evidence("Last Activity / Registry Modified", time_str.clone()),
                             );
                         }
                     }
@@ -464,14 +464,14 @@ unsafe fn scan_usbstor_device(h_root: HKEY, device_key: &str, report: &mut ScanR
                                     FindingCategory::TamperingAndAntiForensics,
                                     VerdictLevel::Warning,
                                     format!(
-                                        "Wykryto podłączenie zewnętrznej pamięci USB w bieżącej sesji systemu Windows: {}. Cheaty i injectory są często uruchamiane z pendrive'a i odłączane przed sprawdzeniem.",
+                                        "External USB storage device connection detected in the current Windows session: {}. Cheats and injectors are frequently launched from flash drives and unplugged before a check.",
                                         friendly_name
                                     ),
                                 )
-                                .with_evidence("Urządzenie USB", friendly_name.clone())
-                                .with_evidence("Identyfikator sprzętowy", device_key.to_string())
-                                .with_evidence("Numer seryjny / Instancja", serial.clone())
-                                .with_evidence("Czas ostatniej modyfikacji / podłączenia", time_str),
+                                .with_evidence("USB Device", friendly_name.clone())
+                                .with_evidence("Hardware ID", device_key.to_string())
+                                .with_evidence("Serial / Instance ID", serial.clone())
+                                .with_evidence("Last Modified / Connected Timestamp", time_str),
                             );
                         }
                     }
@@ -563,23 +563,23 @@ fn scan_mountpoints2_registry(report: &mut ScanReport) {
 
             let in_session = was_executed_in_current_session(ft_raw);
             if in_session {
-                let time_str = format_filetime(ft_raw).unwrap_or_else(|| "Brak daty".to_string());
+                let time_str = format_filetime(ft_raw).unwrap_or_else(|| "No timestamp".to_string());
 
                 match classify_mountpoint2_key(&key_str) {
                     MountPointKind::UncShare(share_path) => {
                         report.add(
                             ScanFinding::new(
-                                "Network Share Mounted via SMB / net use in Current Session",
+                                "Network Share Mounted via SMB / net use in Current Session (MountPoints2)",
                                 FindingCategory::TamperingAndAntiForensics,
                                 VerdictLevel::Warning,
                                 format!(
-                                    "Zarejestrowano dostęp/montowanie zdalnego udziału sieciowego SMB w bieżącej sesji: {}. Technika ta bywa stosowana do uruchamiania cheata bezpośrednio ze zdalnego zasobu lub telefonu i natychmiastowego odłączania go przed sprawdzeniem.",
+                                    "Remote SMB network share mount/access recorded in the current session: {}. This technique can be used to launch cheats directly from a remote share or phone and disconnect before inspection.",
                                     share_path
                                 ),
                             )
-                            .with_evidence("Ścieżka sieciowa UNC", share_path)
-                            .with_evidence("Czas zamontowania / aktywności", time_str)
-                            .with_evidence("Klucz rejestru", format!("MountPoints2\\{}", key_str)),
+                            .with_evidence("UNC Network Path", share_path)
+                            .with_evidence("Mount / Activity Timestamp", time_str)
+                            .with_evidence("Registry Key", format!("MountPoints2\\{}", key_str)),
                         );
                     }
                     MountPointKind::DriveLetter(clean_name)
@@ -587,16 +587,16 @@ fn scan_mountpoints2_registry(report: &mut ScanReport) {
                         if !clean_name.eq_ignore_ascii_case("C:") {
                             report.add(
                                 ScanFinding::new(
-                                    "Removable / External Volume Mounted in Current Session",
+                                    "Removable / External Volume Mounted in Current Session (MountPoints2)",
                                     FindingCategory::WindowsForensics,
                                     VerdictLevel::Information,
                                     format!(
-                                        "Zarejestrowano montowanie wolumenu {} w bieżącej sesji systemu.",
+                                        "Volume {} mount recorded in the current system session.",
                                         clean_name
                                     ),
                                 )
-                                .with_evidence("Punkt montowania (MountPoint)", clean_name)
-                                .with_evidence("Czas zamontowania / aktywności", time_str),
+                                .with_evidence("Mount Point", clean_name)
+                                .with_evidence("Mount / Activity Timestamp", time_str),
                             );
                         }
                     }
@@ -679,15 +679,15 @@ fn scan_active_drives(report: &mut ScanReport) {
                     FindingCategory::TamperingAndAntiForensics,
                     VerdictLevel::Warning,
                     format!(
-                        "W systemie znajduje się obecnie podłączony aktywny nośnik wymienny USB: {}:\\ ({:.2} GB)",
+                        "An active removable USB storage drive is currently connected: {}:\\ ({:.2} GB)",
                         letter as char, size_gb
                     ),
                 )
-                .with_evidence("Litera dysku", format!("{}:\\", letter as char))
-                .with_evidence("Pojemność nośnika", format!("{:.2} GB", size_gb))
+                .with_evidence("Drive Letter", format!("{}:\\", letter as char))
+                .with_evidence("Media Capacity", format!("{:.2} GB", size_gb))
                 .with_evidence(
-                    "Typ nośnika",
-                    "DRIVE_REMOVABLE (Pamięć flash USB / Dysk zewnętrzny)".to_string(),
+                    "Drive Type",
+                    "DRIVE_REMOVABLE (USB Flash Drive / External Storage)".to_string(),
                 ),
             );
         } else if drive_type == DRIVE_REMOTE {
@@ -697,14 +697,14 @@ fn scan_active_drives(report: &mut ScanReport) {
                     FindingCategory::TamperingAndAntiForensics,
                     VerdictLevel::Warning,
                     format!(
-                        "W systemie znajduje się obecnie aktywny zdalny dysk sieciowy: {}:\\",
+                        "An active remote network drive is currently connected: {}:\\",
                         letter as char
                     ),
                 )
-                .with_evidence("Litera dysku", format!("{}:\\", letter as char))
+                .with_evidence("Drive Letter", format!("{}:\\", letter as char))
                 .with_evidence(
-                    "Typ nośnika",
-                    "DRIVE_REMOTE (Udział sieciowy SMB/WebDAV)".to_string(),
+                    "Drive Type",
+                    "DRIVE_REMOTE (SMB/WebDAV Network Share)".to_string(),
                 ),
             );
         }
@@ -771,14 +771,14 @@ fn scan_nodrives_policy(report: &mut ScanReport) {
                                     FindingCategory::TamperingAndAntiForensics,
                                     VerdictLevel::Detection,
                                     format!(
-                                        "W rejestrze systemowym ({}\\Policies\\Explorer) wykryto aktywną polisę NoDrives celowo ukrywającą litery dysków: {}. Jest to technika anti-forensics stosowana do zatajenia dysków lub udziałów sieciowych z cheatami.",
+                                        "Active NoDrives policy detected in the Windows registry ({}\\Policies\\Explorer), deliberately hiding drive letters: {}. This anti-forensics technique is used to conceal drives or network shares containing cheats.",
                                         hive_name, hidden.join(", ")
                                     ),
                                 )
-                                .with_evidence("Ukryte litery dysków", hidden.join(", "))
-                                .with_evidence("Wartość NoDrives", format!("0x{:08X}", data))
+                                .with_evidence("Hidden Drive Letters", hidden.join(", "))
+                                .with_evidence("NoDrives Value", format!("0x{:08X}", data))
                                 .with_evidence(
-                                    "Gałąź rejestru",
+                                    "Registry Hive",
                                     format!("{}\\{}", hive_name, path.trim_end_matches('\0')),
                                 ),
                             );
@@ -831,12 +831,12 @@ fn scan_hkcu_network(report: &mut ScanReport) {
                             FindingCategory::WindowsForensics,
                             VerdictLevel::Information,
                             format!(
-                                "W rejestrze Windows zarejestrowano trwały zmapowany dysk sieciowy {}: -> {}",
+                                "A persistent mapped network drive is registered in the Windows registry: {}: -> {}",
                                 letter, remote_path
                             ),
                         )
-                        .with_evidence("Litera dysku", format!("{}:", letter))
-                        .with_evidence("Ścieżka zdalna (RemotePath)", remote_path),
+                        .with_evidence("Drive Letter", format!("{}:", letter))
+                        .with_evidence("Remote Path", remote_path),
                     );
                 }
             }

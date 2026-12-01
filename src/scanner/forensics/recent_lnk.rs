@@ -177,16 +177,16 @@ fn scan_recent_shortcuts(report: &mut ScanReport) {
                             FindingCategory::WindowsForensics,
                             VerdictLevel::Detection,
                             format!(
-                                "W folderze Recent odnaleziono skrót LNK wskazujący na sfałszowany proces systemowy '{}' pod adresem: {}",
+                                "A Recent LNK shortcut pointing to a masqueraded system process '{}' was found at: {}",
                                 fake_name, fake_target
                             ),
                         )
-                        .with_evidence("Nazwa skrótu", file_name.clone())
-                        .with_evidence("Ścieżka docelowa", fake_target)
-                        .with_evidence("Podszywanie pod proces", fake_name.to_string())
+                        .with_evidence("Shortcut Name", file_name.clone())
+                        .with_evidence("Target Path", fake_target)
+                        .with_evidence("Masqueraded As", fake_name.to_string())
                         .with_evidence(
-                            "Data modyfikacji w bieżącej sesji",
-                            time_str.clone().unwrap_or_else(|| "Bieżąca sesja".to_string()),
+                            "Modification Timestamp",
+                            time_str.clone().unwrap_or_else(|| "Current session".to_string()),
                         ),
                     );
                 }
@@ -214,23 +214,23 @@ fn scan_recent_shortcuts(report: &mut ScanReport) {
                     "Cheat / Loader Shortcut in Windows Recent Artifacts (Current Session)",
                     FindingCategory::WindowsForensics,
                     VerdictLevel::Detection,
-                    "W folderze niedawno otwieranych elementów (Recent) w bieżącej sesji zidentyfikowano skrót LNK wskazujący na oprogramowanie cheata lub loadera.",
+                    "A Recent LNK shortcut pointing to cheat or loader software was identified in the Windows Recent folder during the current session.",
                 )
-                .with_evidence("Nazwa skrótu", file_name)
-                .with_evidence("Ścieżka skrótu", path.to_string_lossy().to_string())
-                .with_evidence("Sesja", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string());
+                .with_evidence("Shortcut Name", file_name)
+                .with_evidence("Shortcut Path", path.to_string_lossy().to_string())
+                .with_evidence("Session Scope", "Current system session (since last PC boot)".to_string());
 
                 if let Some(ref ts) = time_str {
-                    finding = finding.with_evidence("Czas aktywności skrótu", ts.clone());
+                    finding = finding.with_evidence("Shortcut Activity Timestamp", ts.clone());
                 }
 
                 if !target_hint.is_empty() {
                     let target_exists = Path::new(&target_hint).exists();
-                    finding = finding.with_evidence("Ścieżka docelowa skrótu", target_hint);
+                    finding = finding.with_evidence("Target Path", target_hint);
                     if !target_exists {
                         finding = finding.with_evidence(
-                            "Stan pliku docelowego",
-                            "Plik usunięty z dysku po uruchomieniu (ślad po Self-Destruct / usuniętym loaderze)".to_string(),
+                            "Target Disk Status",
+                            "File deleted from disk after execution (Self-Destruct / deleted loader trace)".to_string(),
                         );
                     }
                 }
@@ -364,8 +364,8 @@ fn collect_zone_target_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Skanuje alternatywne strumienie danych (:Zone.Identifier) w folderach Downloads, Desktop oraz OneDrive\Desktop
-/// (dla wszystkich profili użytkowników, do głębokości 2)
+/// Scans NTFS Alternate Data Streams (:Zone.Identifier) in Downloads, Desktop, and OneDrive\Desktop
+/// (across all user profiles, up to depth 2)
 fn scan_zone_identifiers(report: &mut ScanReport) {
     let target_dirs = collect_zone_target_dirs();
 
@@ -505,20 +505,20 @@ fn scan_zone_dir_bounded(
                 "Cheat Download Origin Recorded in Zone.Identifier Stream (Current Session)",
                 FindingCategory::WindowsForensics,
                 VerdictLevel::Detection,
-                "W metadanych pobierania pliku w bieżącej sesji (strumień NTFS Zone.Identifier) wykryto pobranie cheata z zewnętrznego serwera lub sieci Discord.",
+                "File download metadata from the current session (NTFS Zone.Identifier stream) recorded a cheat download from an external server or Discord.",
             )
-            .with_evidence("Plik lokalny", path.to_string_lossy().to_string())
-            .with_evidence("Sesja", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string());
+            .with_evidence("Local File", path.to_string_lossy().to_string())
+            .with_evidence("Session Scope", "Current system session (since last PC boot)".to_string());
 
             if let Some(ref ts) = time_str {
-                finding = finding.with_evidence("Czas pobrania / modyfikacji", ts.clone());
+                finding = finding.with_evidence("Download / Modified Timestamp", ts.clone());
             }
 
             if !host_url.is_empty() {
-                finding = finding.with_evidence("Pobrano z adresu (HostUrl)", host_url);
+                finding = finding.with_evidence("Download URL (HostUrl)", host_url);
             }
             if !referrer_url.is_empty() {
-                finding = finding.with_evidence("Strona źródłowa (ReferrerUrl)", referrer_url);
+                finding = finding.with_evidence("Referrer URL (ReferrerUrl)", referrer_url);
             }
 
             report.add(finding);

@@ -1020,13 +1020,13 @@ pub fn format_system_time(st: SystemTime) -> String {
             let hours = (secs % 86400) / 3600;
             let mins = (secs % 3600) / 60;
             if days > 0 {
-                format!(" ({}d {}h temu)", days, hours)
+                format!(" ({}d {}h ago)", days, hours)
             } else if hours > 0 {
-                format!(" ({}h {}m temu)", hours, mins)
+                format!(" ({}h {}m ago)", hours, mins)
             } else if mins > 0 {
-                format!(" ({}m temu)", mins)
+                format!(" ({}m ago)", mins)
             } else {
-                " (przed chwilą)".to_string()
+                " (just now)".to_string()
             }
         }
         Err(_) => String::new(),
@@ -1061,13 +1061,13 @@ pub fn format_filetime(ft: u64) -> Option<String> {
         let hours = (diff % 86400) / 3600;
         let mins = (diff % 3600) / 60;
         if days > 0 {
-            format!(" ({}d {}h temu)", days, hours)
+            format!(" ({}d {}h ago)", days, hours)
         } else if hours > 0 {
-            format!(" ({}h {}m temu)", hours, mins)
+            format!(" ({}h {}m ago)", hours, mins)
         } else if mins > 0 {
-            format!(" ({}m temu)", mins)
+            format!(" ({}m ago)", mins)
         } else {
-            " (przed chwilą)".to_string()
+            " (just now)".to_string()
         }
     } else {
         String::new()

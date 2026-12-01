@@ -119,17 +119,17 @@ pub fn scan_prefetch(report: &mut ScanReport) {
                                 let modified = super::format_system_time(mtime);
                                 report.add(
                                     ScanFinding::new(
-                                        "Taskkill Executed in Current Session (Process Termination Trace)",
+                                        "Taskkill Executed in Current Session (Prefetch Process Termination Trace)",
                                         FindingCategory::TamperingAndAntiForensics,
                                         VerdictLevel::Warning,
                                         format!(
-                                            "W pamięci Windows Prefetch odnotowano wykonanie narzędzia taskkill.exe w bieżącej sesji systemu ({}). Może wskazywać na procedurę 'Clear explorer' lub ubijanie procesów (występuje też w instalatorach).",
+                                            "Windows Prefetch recorded execution of taskkill.exe in the current system session ({}). This may indicate a 'Clear explorer' routine or forced process termination (also used by legitimate installers).",
                                             modified
                                         ),
                                     )
-                                    .with_evidence("Plik Prefetch", file_name.to_string())
-                                    .with_evidence("Data wykonania", modified)
-                                    .with_evidence("Zastosowanie", "Ubicie procesów (np. taskkill /f /im explorer.exe)".to_string()),
+                                    .with_evidence("Prefetch File", file_name.to_string())
+                                    .with_evidence("Execution Timestamp", modified)
+                                    .with_evidence("Context", "Forced process termination (e.g. taskkill /f /im explorer.exe)".to_string()),
                                 );
                             }
                         }
@@ -151,11 +151,11 @@ pub fn scan_prefetch(report: &mut ScanReport) {
                     if in_current_session && check_prefetch_for_winsock(&path) {
                         report.add(
                             ScanFinding::new(
-                                "Command Prompt Loaded Winsock (WS2_32.DLL) in Current Session",
+                                "Command Prompt Loaded Winsock (WS2_32.DLL) in Current Session (Prefetch)",
                                 FindingCategory::WindowsForensics,
                                 VerdictLevel::Information,
                                 format!(
-                                    "W pamięci podręcznej Windows Prefetch dla {} odnotowano moduł sieciowy WS2_32.DLL. Może wynikać ze skryptów sieciowych lub iniekcji PE.",
+                                    "Windows Prefetch cache for {} recorded network module WS2_32.DLL. This may result from network scripts or PE injection.",
                                     file_name
                                 ),
                             )
@@ -232,7 +232,7 @@ pub fn scan_prefetch(report: &mut ScanReport) {
 
                         let title = "Active Cheat Executable in Current Session (Prefetch)";
                         let verdict = VerdictLevel::Detection;
-                        let scope_desc = "Bieżąca sesja systemu (uruchomiony PO starcie PC)";
+                        let scope_desc = "Current system session (executed after PC boot)";
 
                         report.add(
                             ScanFinding::new(

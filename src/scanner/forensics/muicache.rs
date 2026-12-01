@@ -239,9 +239,9 @@ fn scan_muicache_at_key(
                     // Ignore historical masquerading from before the last PC reboot
                     if in_current_session && reported_paths.insert(norm_lower.clone()) {
                         let status_desc = if file_exists {
-                            "Plik wciąż obecny na dysku"
+                            "File still present on disk"
                         } else {
-                            "Plik został usunięty z dysku po uruchomieniu (Anti-Forensics)"
+                            "File deleted from disk after execution (Anti-Forensics)"
                         };
 
                         let finding = ScanFinding::new(
@@ -249,14 +249,14 @@ fn scan_muicache_at_key(
                             FindingCategory::WindowsForensics,
                             VerdictLevel::Detection,
                             format!(
-                                "Windows Shell MuiCache zarejestrował wykonanie pliku podszywającego się pod proces systemowy w bieżącej sesji: {}",
+                                "Windows Shell MuiCache recorded execution of a file masquerading as a system process in the current session: {}",
                                 normalized_path
                             ),
                         )
                         .with_evidence("Program Path", normalized_path.clone())
                         .with_evidence("Masqueraded As", fake_name.to_string())
-                        .with_evidence("Stan pliku", status_desc.to_string())
-                        .with_evidence("Lokalizacja rejestru", location_desc.to_string());
+                        .with_evidence("Disk Status", status_desc.to_string())
+                        .with_evidence("Registry Location", location_desc.to_string());
 
                         report.add(finding);
                     }
@@ -302,7 +302,7 @@ fn scan_muicache_at_key(
                             }
                         }
 
-                        // Korelacja z plikiem Prefetch (.pf)
+                        // Correlate with Prefetch (.pf) file
                         if !in_current_session && !file_name.is_empty() {
                             if let Some((pf_ft, is_curr_sess)) = check_prefetch_for_executable(&file_name) {
                                 if is_curr_sess {
@@ -321,12 +321,12 @@ fn scan_muicache_at_key(
 
                         if reported_paths.insert(norm_lower.clone()) {
                             let status_desc = if file_exists {
-                                "Plik obecny na dysku"
+                                "File present on disk"
                             } else {
-                                "Plik usunięty w bieżącej sesji"
+                                "File deleted in current session"
                             };
                             let scope_desc =
-                                "Bieżąca sesja systemu (uruchomiony lub modyfikowany PO starcie PC)";
+                                "Current system session (executed or modified after PC boot)";
                             let title =
                                 "Active Unauthorized Tool / Injector Executed in Current Session (MuiCache)";
 
@@ -335,19 +335,19 @@ fn scan_muicache_at_key(
                                 FindingCategory::WindowsForensics,
                                 VerdictLevel::Detection,
                                 format!(
-                                    "Windows Shell MuiCache zarejestrował ślad wykonania aplikacji GUI w bieżącej sesji: {}",
+                                    "Windows Shell MuiCache recorded GUI application execution in the current session: {}",
                                     normalized_path
                                 ),
                             )
                             .with_evidence("Program Path", normalized_path.clone())
-                            .with_evidence("Stan na dysku", status_desc.to_string())
-                            .with_evidence("Zakres czasowy sesji", scope_desc.to_string())
-                            .with_evidence("Lokalizacja rejestru", location_desc.to_string())
+                            .with_evidence("Disk Status", status_desc.to_string())
+                            .with_evidence("Session Scope", scope_desc.to_string())
+                            .with_evidence("Registry Location", location_desc.to_string())
                             .with_evidence("Matched Keyword", trigger.to_string());
 
                             if let Some(ref t_str) = time_evidence {
                                 finding = finding.with_evidence(
-                                    "Czas ostatniej aktywności / modyfikacji",
+                                    "Last Activity / Modified Timestamp",
                                     t_str.clone(),
                                 );
                             }
@@ -356,12 +356,12 @@ fn scan_muicache_at_key(
                                 finding = finding.with_evidence(
                                     match prop_kind {
                                         MuiPropKind::FriendlyAppName => {
-                                            "Nazwa aplikacji (FriendlyAppName)"
+                                            "Application Name (FriendlyAppName)"
                                         }
                                         MuiPropKind::ApplicationCompany => {
-                                            "Firma aplikacji (ApplicationCompany)"
+                                            "Application Company (ApplicationCompany)"
                                         }
-                                        MuiPropKind::DirectName => "Opis z rejestru",
+                                        MuiPropKind::DirectName => "Registry Description",
                                     },
                                     data_str.clone(),
                                 );

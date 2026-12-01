@@ -61,7 +61,6 @@ fn is_memory_readable(addr: *const u8, len: usize) -> bool {
 
 #[cfg(target_arch = "x86_64")]
 fn check_winapi_inline_hooks(report: &mut ScanReport) {
-    let lang = crate::i18n::Language::current();
     let targets = [
         // Critical NTDLL syscalls
         ApiHookTarget { dll_name: "ntdll.dll", fn_name: "NtReadVirtualMemory", is_ntdll_syscall: true, allow_forwarder_thunk: false },
@@ -115,43 +114,20 @@ fn check_winapi_inline_hooks(report: &mut ScanReport) {
                             .collect::<Vec<_>>()
                             .join(" ");
 
-                        let (desc, k_target, k_addr, k_bytes, k_vec, v_vec) = if lang.is_polish() {
-                            (
-                                format!(
-                                    "Wykryto modyfikację prologu funkcji (Inline Hook) w {}!{}. Może to oznaczać próbę fałszowania odczytów przez oprogramowanie zewnętrzne (Anti-Scanner) lub obecność modułu ochronnego AV/EDR — wymaga manualnej weryfikacji.",
-                                    target.dll_name, target.fn_name
-                                ),
-                                "Funkcja docelowa",
-                                "Adres funkcji w pamięci",
-                                "Pierwsze bajty instrukcji (Prolog)",
-                                "Wektor zdarzenia",
-                                "User-Mode API Detour Hook (Anti-Scanner lub AV/EDR)",
-                            )
-                        } else {
-                            (
-                                format!(
-                                    "Detected function prologue modification (Inline Hook) in {}!{}. This may indicate external anti-scanner tampering or a legitimate AV/EDR user-mode hook and requires manual verification.",
-                                    target.dll_name, target.fn_name
-                                ),
-                                "Target Function",
-                                "Function Address",
-                                "First Instruction Bytes (Prologue)",
-                                "Vector",
-                                "User-Mode API Detour Hook (Anti-Scanner or AV/EDR)",
-                            )
-                        };
-
                         report.add(
                             ScanFinding::new(
                                 format!("Scanner Self-Defense Alert: Inline Hook Detected ({}!{})", target.dll_name, target.fn_name),
                                 FindingCategory::TamperingAndAntiForensics,
                                 VerdictLevel::Warning,
-                                desc,
+                                format!(
+                                    "Detected function prologue modification (Inline Hook) in {}!{}. This may indicate external anti-scanner tampering or a legitimate AV/EDR user-mode hook and requires manual verification.",
+                                    target.dll_name, target.fn_name
+                                ),
                             )
-                            .with_evidence(k_target, format!("{}!{}", target.dll_name, target.fn_name))
-                            .with_evidence(k_addr, format!("0x{:X}", proc_ptr as usize))
-                            .with_evidence(k_bytes, hex_bytes)
-                            .with_evidence(k_vec, v_vec),
+                            .with_evidence("Target Function", format!("{}!{}", target.dll_name, target.fn_name))
+                            .with_evidence("Function Address", format!("0x{:X}", proc_ptr as usize))
+                            .with_evidence("First Instruction Bytes (Prologue)", hex_bytes)
+                            .with_evidence("Vector", "User-Mode API Detour Hook (Anti-Scanner or AV/EDR)"),
                         );
                     }
                 }
@@ -261,7 +237,6 @@ fn detect_hook_instructions_ex(
 /// Checks for severe discrepancies between system clocks and the hardware QPC counter,
 /// as well as sustained excessive elapsed time indicating thread suspension or single-stepping.
 fn check_timing_anomalies(report: &mut ScanReport) {
-    let lang = crate::i18n::Language::current();
     unsafe {
         let mut qpc_freq = 0i64;
         windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut qpc_freq);
@@ -306,66 +281,32 @@ fn check_timing_anomalies(report: &mut ScanReport) {
         }
 
         if let Some((qpc_elapsed_ms, tick_elapsed_ms)) = skew_detected {
-            let (desc, k_qpc, k_tick) = if lang.is_polish() {
-                (
-                    format!(
-                        "Wykryto nienaturalną dysproporcję między licznikiem wydajności (QPC: {} ms) a zegarem systemowym (GetTickCount: {} ms). Wskazuje to na zamrażanie wątków lub manipulację czasem procesu.",
-                        qpc_elapsed_ms, tick_elapsed_ms
-                    ),
-                    "Czas QPC",
-                    "Czas GetTickCount",
-                )
-            } else {
-                (
-                    format!(
-                        "Detected an unnatural discrepancy between the performance counter (QPC: {} ms) and system clock (GetTickCount: {} ms), indicating thread suspension or process clock manipulation.",
-                        qpc_elapsed_ms, tick_elapsed_ms
-                    ),
-                    "QPC Elapsed",
-                    "GetTickCount Elapsed",
-                )
-            };
-
             report.add(
                 ScanFinding::new(
                     "Timing Anomaly / Clock Manipulation Detected",
                     FindingCategory::TamperingAndAntiForensics,
                     VerdictLevel::Warning,
-                    desc,
+                    format!(
+                        "Detected an unnatural discrepancy between the performance counter (QPC: {} ms) and system clock (GetTickCount: {} ms), indicating thread suspension or process clock manipulation.",
+                        qpc_elapsed_ms, tick_elapsed_ms
+                    ),
                 )
-                .with_evidence(k_qpc, format!("{} ms", qpc_elapsed_ms))
-                .with_evidence(k_tick, format!("{} ms", tick_elapsed_ms)),
+                .with_evidence("QPC Elapsed", format!("{} ms", qpc_elapsed_ms))
+                .with_evidence("GetTickCount Elapsed", format!("{} ms", tick_elapsed_ms)),
             );
         } else if excessive_qpc_samples == 2 {
-            let (desc, k_qpc, k_tick) = if lang.is_polish() {
-                (
-                    format!(
-                        "Wykryto powtarzalne opóźnienie wykonania krótkiego uśpienia 15 ms (QPC: {} ms w 2 kolejnych próbkach). Może to wskazywać na zamrażanie wątków lub analizę krokową procesu.",
-                        last_qpc_ms
-                    ),
-                    "Czas QPC (ostatnia próbka)",
-                    "Czas GetTickCount (ostatnia próbka)",
-                )
-            } else {
-                (
-                    format!(
-                        "Detected repeated excessive latency during a 15 ms sleep (QPC: {} ms across 2 consecutive samples), which may indicate thread suspension or single-stepping.",
-                        last_qpc_ms
-                    ),
-                    "QPC Elapsed (Last Sample)",
-                    "GetTickCount Elapsed (Last Sample)",
-                )
-            };
-
             report.add(
                 ScanFinding::new(
                     "Timing Anomaly / Sustained Execution Delay",
                     FindingCategory::TamperingAndAntiForensics,
                     VerdictLevel::Warning,
-                    desc,
+                    format!(
+                        "Detected repeated excessive latency during a 15 ms sleep (QPC: {} ms across 2 consecutive samples), which may indicate thread suspension or single-stepping.",
+                        last_qpc_ms
+                    ),
                 )
-                .with_evidence(k_qpc, format!("{} ms", last_qpc_ms))
-                .with_evidence(k_tick, format!("{} ms", last_tick_ms)),
+                .with_evidence("QPC Elapsed (Last Sample)", format!("{} ms", last_qpc_ms))
+                .with_evidence("GetTickCount Elapsed (Last Sample)", format!("{} ms", last_tick_ms)),
             );
         }
     }

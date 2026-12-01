@@ -89,7 +89,7 @@ impl YaraScannerEngine {
                     loaded += 1;
                 }
                 Err(err) => {
-                    errors.push(format!("Błąd kompilacji wbudowanej reguły {}: {}", rule.name, err));
+                    errors.push(format!("Failed to compile embedded YARA rule {}: {}", rule.name, err));
                 }
             }
         }
@@ -110,7 +110,7 @@ impl YaraScannerEngine {
                         }
                         Err(err) => {
                             errors.push(format!(
-                                "Błąd dołączania reguły YARA w pliku {}: {}",
+                                "Failed to attach YARA rule in file {}: {}",
                                 custom_rule.file_name, err
                             ));
                         }
@@ -118,7 +118,7 @@ impl YaraScannerEngine {
                 }
                 Err(err) => {
                     errors.push(format!(
-                        "Błąd składni reguły YARA w pliku {}: {}",
+                        "YARA syntax error in file {}: {}",
                         custom_rule.file_name, err
                     ));
                 }

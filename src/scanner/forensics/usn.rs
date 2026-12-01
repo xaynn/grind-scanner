@@ -347,12 +347,12 @@ pub fn scan_usn_journal(drive_letter: char, report: &mut ScanReport) {
                                 let (title, desc) = if is_rename_old {
                                     (
                                         "Cheat Executable/Mod Renamed in Current Session (USN Journal Trace)",
-                                        format!("Dziennik NTFS USN Journal zarejestrował zmianę nazwy pliku cheata/loadera: {} (próba ukrycia/zamaskowania)", file_name),
+                                        format!("NTFS USN Journal recorded renaming of a cheat/loader file: {} (attempt to conceal/masquerade)", file_name),
                                     )
                                 } else {
                                     (
                                         base_title,
-                                        format!("Dziennik NTFS USN Journal zarejestrował usunięcie pliku: {}", file_name),
+                                        format!("NTFS USN Journal recorded deletion of file: {}", file_name),
                                     )
                                 };
 
@@ -368,12 +368,12 @@ pub fn scan_usn_journal(drive_letter: char, report: &mut ScanReport) {
 
                                     let scope_desc = if in_current_session {
                                         if is_rename_old {
-                                            "Bieżąca sesja systemu (zmieniono nazwę PO starcie PC / tuż przed sprawdzeniem)"
+                                            "Current system session (renamed after PC boot / prior to inspection)"
                                         } else {
-                                            "Bieżąca sesja systemu (usunięty PO starcie PC / tuż przed sprawdzeniem)"
+                                            "Current system session (deleted after PC boot / prior to inspection)"
                                         }
                                     } else {
-                                        "Poprzednia sesja systemu"
+                                        "Previous system session"
                                     };
 
                                     let category = if title.contains("Anti-Forensics") || is_rename_old {
@@ -388,12 +388,12 @@ pub fn scan_usn_journal(drive_letter: char, report: &mut ScanReport) {
                                         verdict,
                                         desc,
                                     )
-                                    .with_evidence("Nazwa pliku", file_name)
-                                    .with_evidence("Czas operacji", timestamp_str)
-                                    .with_evidence("Operacja NTFS", if is_rename_old { "RENAME (Przemianowanie pliku)".to_string() } else { "DELETE (Usunięcie pliku)".to_string() })
-                                    .with_evidence("Zakres sesji", scope_desc.to_string())
+                                    .with_evidence("File Name", file_name)
+                                    .with_evidence("Operation Timestamp", timestamp_str)
+                                    .with_evidence("NTFS Operation", if is_rename_old { "RENAME (File renamed)".to_string() } else { "DELETE (File deleted)".to_string() })
+                                    .with_evidence("Session Scope", scope_desc.to_string())
                                     .with_evidence("USN", header.usn.to_string())
-                                    .with_evidence("Partycja", format!("{}:", drive_letter));
+                                    .with_evidence("Volume", format!("{}:", drive_letter));
 
                                     if let Some(trig) = matched_trigger {
                                         finding = finding.with_evidence("Matched Keyword", trig.to_string());

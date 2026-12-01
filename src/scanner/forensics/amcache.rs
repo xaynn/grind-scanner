@@ -79,9 +79,9 @@ pub fn scan_amcache(report: &mut ScanReport) {
                             "Amcache.hve Locked by Windows Kernel (Live Registry Hive)",
                             FindingCategory::WindowsForensics,
                             VerdictLevel::Information,
-                            "Plik Amcache.hve jest obecnie zablokowany na wyłączność przez jądro systemu Windows (ERROR_SHARING_VIOLATION) i nie znaleziono dostępnej kopii w tle (Volume Shadow Copy).",
+                            "Amcache.hve is currently exclusively locked by the Windows kernel (ERROR_SHARING_VIOLATION) and no accessible Volume Shadow Copy was found.",
                         )
-                        .with_evidence("Ścieżka pliku", amcache_path)
+                        .with_evidence("File Path", amcache_path)
                         .with_evidence("Win32 Error", "32 (ERROR_SHARING_VIOLATION)".to_string()),
                     );
                     return;
@@ -93,11 +93,11 @@ pub fn scan_amcache(report: &mut ScanReport) {
                         FindingCategory::WindowsForensics,
                         VerdictLevel::Information,
                         format!(
-                            "Odczyt bazy Amcache.hve (rejestr kompatybilności aplikacji) nie powiódł się ({}). Wymagane uprawnienia administratora.",
+                            "Failed to read the Amcache.hve database (Application Compatibility registry hive) ({}). Administrator privileges are required.",
                             err
                         ),
                     )
-                    .with_evidence("Ścieżka pliku", amcache_path),
+                    .with_evidence("File Path", amcache_path),
                 );
                 return;
             }
@@ -203,12 +203,12 @@ pub fn scan_amcache(report: &mut ScanReport) {
                         "Masqueraded System Process in Current Session (Amcache)",
                         FindingCategory::WindowsForensics,
                         VerdictLevel::Detection,
-                        format!("Baza Amcache.hve zarejestrowała wykonanie sfałszowanego procesu systemowego '{}' w bieżącej sesji: {}", fake_name, path_str),
+                        format!("Amcache.hve recorded execution of a masqueraded system process '{}' in the current session: {}", fake_name, path_str),
                     )
-                    .with_evidence("Ścieżka pliku (Amcache)", path_str.clone())
-                    .with_evidence("Podszywanie pod proces", fake_name.to_string())
-                    .with_evidence("Czas aktywności w bieżącej sesji", time_str.clone().unwrap_or_else(|| "Bieżąca sesja".to_string()))
-                    .with_evidence("Baza dowodowa", source_label.clone()),
+                    .with_evidence("File Path (Amcache)", path_str.clone())
+                    .with_evidence("Masqueraded As", fake_name.to_string())
+                    .with_evidence("Activity Timestamp", time_str.clone().unwrap_or_else(|| "Current session".to_string()))
+                    .with_evidence("Evidence Source", source_label.clone()),
                 );
                 findings_count += 1;
             }
@@ -221,9 +221,9 @@ pub fn scan_amcache(report: &mut ScanReport) {
             if in_current_session {
                 if reported_paths.insert(lower.clone()) {
                     let status_disk = if file_exists {
-                        "Plik nadal obecny na dysku"
+                        "File still present on disk"
                     } else {
-                        "Plik USUNIĘTY z dysku po wykonaniu w bieżącej sesji (Anti-Forensics / Self-Destruct)"
+                        "File DELETED from disk after execution in current session (Anti-Forensics / Self-Destruct)"
                     };
 
                     let mut finding = ScanFinding::new(
@@ -231,19 +231,19 @@ pub fn scan_amcache(report: &mut ScanReport) {
                         FindingCategory::WindowsForensics,
                         VerdictLevel::Detection,
                         format!(
-                            "Baza kompatybilności Windows Amcache.hve zarejestrowała narzędzie/cheata w bieżącej sesji systemu: {}. {}",
+                            "Windows Application Compatibility database (Amcache.hve) recorded a cheat/tool in the current system session: {}. {}",
                             path_str, status_disk
                         ),
                     )
-                    .with_evidence("Ścieżka pliku (Amcache)", path_str.clone())
-                    .with_evidence("Nazwa pliku", file_name.to_string())
-                    .with_evidence("Dopasowany wzorzec", kw.to_string())
-                    .with_evidence("Status na dysku", status_disk.to_string())
-                    .with_evidence("Sesja", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string())
-                    .with_evidence("Baza dowodowa", source_label.clone());
+                    .with_evidence("File Path (Amcache)", path_str.clone())
+                    .with_evidence("File Name", file_name.to_string())
+                    .with_evidence("Matched Pattern", kw.to_string())
+                    .with_evidence("Disk Status", status_disk.to_string())
+                    .with_evidence("Session Scope", "Current system session (since last PC boot)".to_string())
+                    .with_evidence("Evidence Source", source_label.clone());
 
                     if let Some(ref t) = time_str {
-                        finding = finding.with_evidence("Czas aktywności", t.clone());
+                        finding = finding.with_evidence("Activity Timestamp", t.clone());
                     }
 
                     report.add(finding);
@@ -255,15 +255,15 @@ pub fn scan_amcache(report: &mut ScanReport) {
                     FindingCategory::WindowsForensics,
                     VerdictLevel::Warning,
                     format!(
-                        "Baza Amcache.hve zawiera wpis dla usuniętego pliku o nazwie cheata/loadera: {}.",
+                        "Amcache.hve contains an entry for a deleted cheat/loader file: {}.",
                         path_str
                     ),
                 )
-                .with_evidence("Ścieżka pliku (Amcache)", path_str.clone())
-                .with_evidence("Nazwa pliku", file_name.to_string())
-                .with_evidence("Dopasowany wzorzec", kw.to_string())
-                .with_evidence("Status na dysku", "Plik usunięty z dysku (brak na dysku)".to_string())
-                .with_evidence("Baza dowodowa", source_label.clone());
+                .with_evidence("File Path (Amcache)", path_str.clone())
+                .with_evidence("File Name", file_name.to_string())
+                .with_evidence("Matched Pattern", kw.to_string())
+                .with_evidence("Disk Status", "File deleted from disk (missing on disk)".to_string())
+                .with_evidence("Evidence Source", source_label.clone());
 
                 report.add(finding);
                 findings_count += 1;

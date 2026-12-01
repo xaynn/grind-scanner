@@ -249,7 +249,7 @@ unsafe fn scan_userassist_guid(
                         )
                         .with_evidence("Program Path", normalized.clone())
                         .with_evidence("Masqueraded As", fake_name.to_string())
-                        .with_evidence("Session Scope", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string())
+                        .with_evidence("Session Scope", "Current system session (since last PC boot)".to_string())
                         .with_evidence("Run Count", format!("{}x", run_count));
 
                         if let Some(ref lr) = last_run {
@@ -277,7 +277,7 @@ unsafe fn scan_userassist_guid(
                         if reported_paths.insert(norm_lower.clone()) {
                             let title = "Active Cheat Execution in Current Session (UserAssist)";
                             let verdict = VerdictLevel::Detection;
-                            let scope_desc = "Bieżąca sesja systemu (uruchomiony PO starcie PC)";
+                            let scope_desc = "Current system session (executed after PC boot)";
 
                             let mut finding = ScanFinding::new(
                                 title,
@@ -314,7 +314,7 @@ unsafe fn scan_userassist_guid(
                             )
                             .with_evidence("Program Path", normalized.clone())
                             .with_evidence("Disk Status", "File deleted / missing (Self-destruct trace)".to_string())
-                            .with_evidence("Session Scope", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string())
+                            .with_evidence("Session Scope", "Current system session (since last PC boot)".to_string())
                             .with_evidence("Run Count", format!("{}x", run_count));
 
                             if let Some(ref lr) = last_run {
@@ -334,7 +334,7 @@ unsafe fn scan_userassist_guid(
                                 )
                                 .with_evidence("Program Path", normalized.clone())
                                 .with_evidence("Digital Signature", "None (Unsigned binary)".to_string())
-                                .with_evidence("Session Scope", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string())
+                                .with_evidence("Session Scope", "Current system session (since last PC boot)".to_string())
                                 .with_evidence("Run Count", format!("{}x", run_count));
 
                                 if let Some(ref lr) = last_run {

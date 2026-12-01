@@ -994,17 +994,17 @@ fn check_loaded_modules(
                     {
                         report.add(
                             ScanFinding::new(
-                                format!("Wykryto moduł DLL z własnej reguły: {}", cr.name),
+                                format!("Custom Rule DLL Module Detected: {}", cr.name),
                                 FindingCategory::MinecraftRuntime,
                                 cr.level,
                                 format!(
-                                    "Proces załadował moduł DLL wskazany we własnej regule (plik: {})",
+                                    "Process loaded a DLL module matching a custom rule (file: {}).",
                                     cr.source_file
                                 ),
                             )
-                            .with_evidence("Moduł DLL", mod_name.clone())
-                            .with_evidence("Ścieżka", mod_path.clone())
-                            .with_evidence("Własna reguła", cr.source_file.clone()),
+                            .with_evidence("DLL Module", mod_name.clone())
+                            .with_evidence("Path", mod_path.clone())
+                            .with_evidence("Custom Rule", cr.source_file.clone()),
                         );
                     }
                 }
@@ -1398,7 +1398,7 @@ fn check_memory_regions(
                 FindingCategory::MemoryInspection,
                 VerdictLevel::Detection,
                 format!(
-                    "Wykryto {} region(y/ów) pamięci unbacked zawierających manual-mapped moduły PE cheata.",
+                    "Detected {} unbacked memory region(s) containing manual-mapped cheat PE modules.",
                     unbacked_pe_count
                 ),
             )
@@ -1413,11 +1413,11 @@ fn check_memory_regions(
                 FindingCategory::MinecraftRuntime,
                 VerdictLevel::Warning,
                 format!(
-                    "Proces javaw.exe posiada {} regionów RWX w pamięci prywatnej (HotSpot JIT + potential code injections).",
+                    "Process javaw.exe has {} RWX regions in private memory (HotSpot JIT + potential code injections).",
                     rwx_count
                 ),
             )
-            .with_evidence("Liczba regionów RWX", rwx_count.to_string()),
+            .with_evidence("RWX Region Count", rwx_count.to_string()),
         );
     }
 }
@@ -1538,7 +1538,7 @@ fn check_floating_threads(
                                                 "Injected Floating Thread Detected",
                                                 FindingCategory::MemoryInspection,
                                                 VerdictLevel::Detection,
-                                                "Wykryto aktywny wątek rozpoczynający się w niepodpisanej pamięci prywatnej (MEM_PRIVATE) z artefaktami PE poza HotSpot JIT CodeCache. Jest to uniwersalny dowód wstrzyknięcia cheata natywnego (Manual Map DLL / Shellcode).",
+                                                "Detected an active thread starting in unsigned private memory (MEM_PRIVATE) with PE artifacts outside HotSpot JIT CodeCache. This is a universal indicator of native cheat injection (Manual Map DLL / Shellcode).",
                                             )
                                             .with_evidence("Thread ID", te.th32ThreadID.to_string())
                                             .with_evidence("Start Address", format!("0x{:X}", start_addr))
@@ -1552,7 +1552,7 @@ fn check_floating_threads(
                                                 "Unbacked Thread Start Address (Review Required)",
                                                 FindingCategory::MemoryInspection,
                                                 VerdictLevel::Warning,
-                                                "Wykryto wątek rozpoczynający się w małym regionie niepodpisanej pamięci prywatnej (<= 64 KB, bez nagłówka PE) poza HotSpot JIT CodeCache. Może to być shellcode lub legalna trampolina FFI/natywna – wymaga weryfikacji.",
+                                                "Detected a thread starting in a small unsigned private memory region (<= 64 KB, no PE header) outside HotSpot JIT CodeCache. This may be shellcode or a legitimate FFI/native trampoline - manual verification required.",
                                             )
                                             .with_evidence("Thread ID", te.th32ThreadID.to_string())
                                             .with_evidence("Start Address", format!("0x{:X}", start_addr))
@@ -2231,7 +2231,7 @@ static INTERACT_ACC_FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock
 static MOUSE_ACC_FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
 
 /// Scans memory buffer for unauthorized Mixins modifying sensitive game mechanics
-/// (np. EndCrystalItem, ClientPlayerInteractionManager, MouseHandler).
+/// (e.g. EndCrystalItem, ClientPlayerInteractionManager, MouseHandler).
 /// Emits a Warning so screenshare inspectors can manually verify unknown mods.
 fn check_generic_mixin_anomalies(
     slice: &[u8],
@@ -2250,11 +2250,11 @@ fn check_generic_mixin_anomalies(
                         format!("Generic Combat Mixin Anomaly: {}", full_class),
                         FindingCategory::MinecraftRuntime,
                         VerdictLevel::Warning,
-                        "Wykryto mixin modyfikujący mechanikę kryształów (EndCrystalItemMixin). Wzorzec może wskazywać na moduł AutoCrystal / FastCrystal.",
+                        "Detected a mixin modifying end crystal mechanics (EndCrystalItemMixin). This pattern may indicate an AutoCrystal / FastCrystal module.",
                     )
                     .with_evidence("Mixin Class", full_class)
                     .with_evidence("Target Class", "net.minecraft.item.EndCrystalItem".to_string())
-                    .with_evidence("Adres pamięci", format!("0x{:X}", base_addr + offset)),
+                    .with_evidence("Memory Address", format!("0x{:X}", base_addr + offset)),
                 );
             }
         }
@@ -2271,11 +2271,11 @@ fn check_generic_mixin_anomalies(
                         format!("Generic Combat/Interaction Mixin Anomaly: {}", full_class),
                         FindingCategory::MinecraftRuntime,
                         VerdictLevel::Warning,
-                        "Wykryto niestandardowy mixin modyfikujący rdzeń interakcji gracza (ClientPlayerInteractionManager). Wzorzec może wskazywać na Reach, FastBreak lub modyfikacje walki.",
+                        "Detected a custom mixin modifying core player interaction handling (ClientPlayerInteractionManager). This pattern may indicate Reach, FastBreak, or combat modifications.",
                     )
                     .with_evidence("Mixin Class", full_class)
                     .with_evidence("Target Class", "net.minecraft.client.network.ClientPlayerInteractionManager".to_string())
-                    .with_evidence("Adres pamięci", format!("0x{:X}", base_addr + offset)),
+                    .with_evidence("Memory Address", format!("0x{:X}", base_addr + offset)),
                 );
             }
         }
@@ -2291,11 +2291,11 @@ fn check_generic_mixin_anomalies(
                         format!("Generic Combat/Interaction Accessor Anomaly: {}", full_class),
                         FindingCategory::MinecraftRuntime,
                         VerdictLevel::Warning,
-                        "Wykryto niestandardowy akcesor menedżera interakcji (ClientPlayerInteractionManagerAccessor). Wymaga manualnej weryfikacji modułu.",
+                        "Detected a custom player interaction manager accessor (ClientPlayerInteractionManagerAccessor). Manual verification of the mod is required.",
                     )
                     .with_evidence("Accessor Class", full_class)
                     .with_evidence("Target Class", "net.minecraft.client.network.ClientPlayerInteractionManager".to_string())
-                    .with_evidence("Adres pamięci", format!("0x{:X}", base_addr + offset)),
+                    .with_evidence("Memory Address", format!("0x{:X}", base_addr + offset)),
                 );
             }
         }
@@ -2312,10 +2312,10 @@ fn check_generic_mixin_anomalies(
                         format!("Generic Mouse Hook Mixin: {}", full_class),
                         FindingCategory::MinecraftRuntime,
                         VerdictLevel::Warning,
-                        "Wykryto niestandardowy mixin akcesora myszy (MouseHandlerAccessor). Wzorzec może wskazywać na emulację kliknięć myszy.",
+                        "Detected a custom mouse handler accessor mixin (MouseHandlerAccessor). This pattern may indicate mouse click emulation.",
                     )
                     .with_evidence("Mixin Class", full_class)
-                    .with_evidence("Adres pamięci", format!("0x{:X}", base_addr + offset)),
+                    .with_evidence("Memory Address", format!("0x{:X}", base_addr + offset)),
                 );
             }
         }
@@ -2337,372 +2337,372 @@ struct CheatPatternRule {
 fn get_builtin_cheat_patterns() -> &'static [CheatPatternRule] {
     &[
         // --- GHOST CLIENTS & INJECTORS ---
-        CheatPatternRule { pattern: "doomsdayclient", name: "Doomsday Ghost Client Core", description: "Wykryto moduł główny Doomsday Client w procesie javaw.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "doomsday.rip", name: "Doomsday Client Backend", description: "Wykryto odwołania sieciowe/konfiguracyjne Doomsday.rip.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "vape.gg", name: "Vape Client Backend", description: "Wykryto domenę serwerów Vape v4/Lite w procesie javaw.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "vapeclient", name: "Vape Ghost Client", description: "Wykryto sygnaturę jądra klienta Vape.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "(JLcn/gov/vape/util/jvmti/ClassLoadHook;)I", name: "Vape JVMTI Hook", description: "Wykryto bezpośredni hook JVM-TI klienta Vape.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Allows the autoclicker to work within the inventory", name: "Vape V4 Autoclicker", description: "Wykryto string konfiguracyjny autoclickera Vape V4.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Enables the use of a different autoclicker randomization", name: "Vape V4 Randomizer", description: "Wykryto algorytm randomizacji kliknięć Vape V4.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "drip.client", name: "Drip Lite Client", description: "Wykryto instancję ghost clienta Drip Lite.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "drip.gg", name: "Drip Backend", description: "Wykryto adresy backendu klienta Drip.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "ravenbplus", name: "Raven B+ Client", description: "Wykryto ślady ghost clienta Raven B+ w pamięci JVM.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "raven b+", name: "Raven B+ Client", description: "Wykryto ciąg identyfikacyjny Raven B+.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "slinkyhook.dll", name: "Slinky Hook DLL", description: "Wykryto bibliotekę wstrzykującą Slinkyhook.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "slinky_library.dll", name: "Slinky Library DLL", description: "Wykryto natywną bibliotekę Slinky Library.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "slinky.gg", name: "Slinky Backend", description: "Wykryto domenę usługi Slinky Ghost Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "doomsdayclient", name: "Doomsday Ghost Client Core", description: "Detected core Doomsday Client module in javaw process.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "doomsday.rip", name: "Doomsday Client Backend", description: "Detected Doomsday.rip network/configuration references.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "vape.gg", name: "Vape Client Backend", description: "Detected Vape v4/Lite server domain in javaw process.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "vapeclient", name: "Vape Ghost Client", description: "Detected Vape client core signature.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "(JLcn/gov/vape/util/jvmti/ClassLoadHook;)I", name: "Vape JVMTI Hook", description: "Detected direct Vape client JVMTI hook.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Allows the autoclicker to work within the inventory", name: "Vape V4 Autoclicker", description: "Detected Vape V4 autoclicker configuration string.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Enables the use of a different autoclicker randomization", name: "Vape V4 Randomizer", description: "Detected Vape V4 click randomization algorithm string.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "drip.client", name: "Drip Lite Client", description: "Detected Drip Lite ghost client instance.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "drip.gg", name: "Drip Backend", description: "Detected Drip client backend addresses.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "ravenbplus", name: "Raven B+ Client", description: "Detected Raven B+ ghost client traces in JVM memory.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "raven b+", name: "Raven B+ Client", description: "Detected Raven B+ identifier string.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "slinkyhook.dll", name: "Slinky Hook DLL", description: "Detected Slinkyhook injection library.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "slinky_library.dll", name: "Slinky Library DLL", description: "Detected native Slinky Library DLL.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "slinky.gg", name: "Slinky Backend", description: "Detected Slinky Ghost Client service domain.", level: VerdictLevel::Detection },
         // --- LIQUIDBOUNCE CLIENT ---
-        CheatPatternRule { pattern: "LiquidBounce.jar", name: "LiquidBounce JAR Artifact", description: "Wykryto obecność pliku wykonywalnego LiquidBounce.jar w pamięci procesu.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "net/ccbluex/liquidbounce/injection/mixins", name: "LiquidBounce Injected Mixins", description: "Wykryto wstrzyknięte mixiny modyfikujące kod gry (LiquidBounce).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "net/ccbluex/liquidbounce/features/module", name: "LiquidBounce Module Tree", description: "Wykryto drzewo modułów cheata LiquidBounce.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "api.liquidbounce.net", name: "LiquidBounce API Endpoint", description: "Wykryto połączenie lub konfigurację API LiquidBounce.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "cloud.liquidbounce.net", name: "LiquidBounce Cloud Service", description: "Wykryto usługę chmurową LiquidBounce Cloud.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "capes.liquidbounce.net", name: "LiquidBounce Cape Server", description: "Wykryto serwer pelerynek LiquidBounce.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "LiquidChat", name: "LiquidBounce LiquidChat", description: "Wykryto protokół komunikatora LiquidChat klienta LiquidBounce.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "assets/minecraft/haru", name: "Haru Ghost Client", description: "Wykryto assety wewnętrznego ghost clienta Haru.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "assets/minecraft/sakura", name: "Sakura Ghost Client", description: "Wykryto assety ghost clienta Sakura.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "kura.client", name: "Kura Ghost Client", description: "Wykryto stringi ghost clienta Kura.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "entropy.club", name: "Entropy Ghost Client", description: "Wykryto odwołania do klienta Entropy.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "breeze.rip", name: "Breeze Client", description: "Wykryto domenę klienta Breeze.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "breeze.dll", name: "Breeze Client DLL", description: "Wykryto załadowaną bibliotekę Breeze DLL.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "lithiumclient.wtf", name: "Lithium Client", description: "Wykryto sygnatury Lithium Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "lol/lwes/voilloader", name: "VoilLoader Injector", description: "Wykryto pakiet wstrzykujący VoilLoader.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "lol/lwes/voil/Native", name: "VoilLoader Native Interface", description: "Wykryto natywny interfejs VoilLoader.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "LiquidBounce.jar", name: "LiquidBounce JAR Artifact", description: "Detected LiquidBounce.jar executable artifact in process memory.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "net/ccbluex/liquidbounce/injection/mixins", name: "LiquidBounce Injected Mixins", description: "Detected injected LiquidBounce mixins modifying game code.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "net/ccbluex/liquidbounce/features/module", name: "LiquidBounce Module Tree", description: "Detected LiquidBounce cheat module tree.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "api.liquidbounce.net", name: "LiquidBounce API Endpoint", description: "Detected LiquidBounce API connection or configuration.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "cloud.liquidbounce.net", name: "LiquidBounce Cloud Service", description: "Detected LiquidBounce Cloud service reference.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "capes.liquidbounce.net", name: "LiquidBounce Cape Server", description: "Detected LiquidBounce cape server reference.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "LiquidChat", name: "LiquidBounce LiquidChat", description: "Detected LiquidBounce LiquidChat messaging protocol.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "assets/minecraft/haru", name: "Haru Ghost Client", description: "Detected internal Haru ghost client assets.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "assets/minecraft/sakura", name: "Sakura Ghost Client", description: "Detected Sakura ghost client assets.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "kura.client", name: "Kura Ghost Client", description: "Detected Kura ghost client strings.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "entropy.club", name: "Entropy Ghost Client", description: "Detected references to Entropy client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "breeze.rip", name: "Breeze Client", description: "Detected Breeze client domain.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "breeze.dll", name: "Breeze Client DLL", description: "Detected loaded Breeze DLL library.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "lithiumclient.wtf", name: "Lithium Client", description: "Detected Lithium Client signatures.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "lol/lwes/voilloader", name: "VoilLoader Injector", description: "Detected VoilLoader injector package.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "lol/lwes/voil/Native", name: "VoilLoader Native Interface", description: "Detected VoilLoader native interface.", level: VerdictLevel::Detection },
         // --- MARLOW CLIENT (EclipseWare) ---
-        CheatPatternRule { pattern: "com/eclipseware/imnotcheatingyouare", name: "Marlow Client Package (EclipseWare)", description: "Wykryto główny pakiet klasowy cheata Marlow Client (imnotcheatingyouare).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "ImnotcheatingyouareClient", name: "Marlow Client Core Class", description: "Wykryto klasę rozruchową cheata Marlow Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "imnotcheatingyouare.client.mixins", name: "Marlow Client Mixins Config", description: "Wykryto konfigurację mixinów wstrzykujących cheata Marlow Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "imnotcheatingyouare.mixins.json", name: "Marlow Client Mixin JSON", description: "Wykryto definicję wstrzyknięć mixinów cheata Marlow Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "config/imnotcheatingyouare", name: "Marlow Client Config Directory", description: "Wykryto ścieżkę konfiguracji modułów cheata Marlow Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "assets/imnotcheatingyouare", name: "Marlow Client Assets", description: "Wykryto zasoby graficzne/shadery cheata Marlow Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Marlowwww Client", name: "Marlow Client Fabric Mod", description: "Wykryto metadane Fabric cheata Marlow Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "com/eclipseware/imnotcheatingyouare/client/module/impl", name: "Marlow Client Module Tree", description: "Wykryto drzewo modułów bojowych i automatyzacji cheata Marlow Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com/eclipseware/imnotcheatingyouare", name: "Marlow Client Package (EclipseWare)", description: "Detected core package of Marlow Client cheat (imnotcheatingyouare).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "ImnotcheatingyouareClient", name: "Marlow Client Core Class", description: "Detected bootstrap class of Marlow Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "imnotcheatingyouare.client.mixins", name: "Marlow Client Mixins Config", description: "Detected injected mixins configuration of Marlow Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "imnotcheatingyouare.mixins.json", name: "Marlow Client Mixin JSON", description: "Detected mixin injection definition of Marlow Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "config/imnotcheatingyouare", name: "Marlow Client Config Directory", description: "Detected module configuration path of Marlow Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "assets/imnotcheatingyouare", name: "Marlow Client Assets", description: "Detected graphical assets/shaders of Marlow Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Marlowwww Client", name: "Marlow Client Fabric Mod", description: "Detected Fabric metadata of Marlow Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com/eclipseware/imnotcheatingyouare/client/module/impl", name: "Marlow Client Module Tree", description: "Detected combat and automation module tree of Marlow Client cheat.", level: VerdictLevel::Detection },
         // --- PRESTIGE CLIENT ---
-        CheatPatternRule { pattern: "dev/zprestige/prestige", name: "Prestige Client Package", description: "Wykryto główny pakiet klasowy cheata Prestige Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "PrestigeClient", name: "Prestige Client Core", description: "Wykryto odwołanie do klasy PrestigeClient.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "api.prestigeclient.vip", name: "Prestige Injector API", description: "Wykryto połączenie API downloadera cheata Prestige.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "prestigeclient.vip", name: "Prestige Client Backend", description: "Wykryto domenę serwerów licencji cheata Prestige.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "attachment;filename=prestige.jar", name: "Prestige Client Payload", description: "Wykryto nagłówek pobierania pliku JAR cheata Prestige.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Glass + violet, Prestige Client theme", name: "Prestige Client Theme", description: "Wykryto unikalny ciąg motywu graficznego Prestige Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Adds a random amount in this range to your reach", name: "Prestige Reach Setting", description: "Wykryto konfigurację modułu Reach w Prestige Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Rolls this chance on each extended-reach hit", name: "Prestige Reach Chance", description: "Wykryto parametr szansy Reach w Prestige Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Rolls this chance on each Breach swap opportunity", name: "Prestige AutoSwap Setting", description: "Wykryto moduł automatycznej zmiany broni w Prestige Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "RMB WTAP, LMB TBOT, AUTO JUMP RESET GOT ME LT3", name: "Prestige Combat Config", description: "Wykryto unikalną konfigurację modułów walki cheata Prestige.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "JNI_OnLoad not found in DLL", name: "Prestige Injected DLL", description: "Wykryto błąd ładowania JNI charakterystyczny dla cheata Prestige.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev/zprestige/prestige", name: "Prestige Client Package", description: "Detected core class package of Prestige Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "PrestigeClient", name: "Prestige Client Core", description: "Detected reference to PrestigeClient class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "api.prestigeclient.vip", name: "Prestige Injector API", description: "Detected Prestige cheat downloader API endpoint.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "prestigeclient.vip", name: "Prestige Client Backend", description: "Detected Prestige cheat license server domain.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "attachment;filename=prestige.jar", name: "Prestige Client Payload", description: "Detected JAR download header for Prestige cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Glass + violet, Prestige Client theme", name: "Prestige Client Theme", description: "Detected unique Prestige Client GUI theme string.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Adds a random amount in this range to your reach", name: "Prestige Reach Setting", description: "Detected Reach module configuration in Prestige Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Rolls this chance on each extended-reach hit", name: "Prestige Reach Chance", description: "Detected Reach chance parameter in Prestige Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Rolls this chance on each Breach swap opportunity", name: "Prestige AutoSwap Setting", description: "Detected automatic weapon swap module in Prestige Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "RMB WTAP, LMB TBOT, AUTO JUMP RESET GOT ME LT3", name: "Prestige Combat Config", description: "Detected unique Prestige cheat combat module configuration.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "JNI_OnLoad not found in DLL", name: "Prestige Injected DLL", description: "Detected JNI loading error string characteristic of Prestige cheat.", level: VerdictLevel::Detection },
 
         // --- WATER CLIENT (CPvP / 1.21 Macro Ghost Client) ---
-        CheatPatternRule { pattern: "COMBAT/Auto Crystal/openTime", name: "Water Client (Auto Crystal)", description: "Wykryto moduł Auto Crystal w strukturze GUI Water Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "COMBAT/Double Anchor/openTime", name: "Water Client (Double Anchor)", description: "Wykryto moduł Double Anchor w strukturze GUI Water Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "COMBAT/AutoDoubleHand/openTime", name: "Water Client (AutoDoubleHand)", description: "Wykryto moduł AutoDoubleHand w strukturze GUI Water Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "COMBAT/Hover Totem/openTime", name: "Water Client (Hover Totem)", description: "Wykryto moduł Hover Totem w strukturze GUI Water Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "COMBAT/Anchor Macro/openTime", name: "Water Client (Anchor Macro)", description: "Wykryto moduł Anchor Macro w strukturze GUI Water Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "COMBAT/Mace Swap/openTime", name: "Water Client (Mace Swap)", description: "Wykryto moduł Mace Swap w strukturze GUI Water Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "COMBAT/Shield Breaker/openTime", name: "Water Client (Shield Breaker)", description: "Wykryto moduł Shield Breaker w strukturze GUI Water Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "COMBAT/Auto Inv Totem/openTime", name: "Water Client (Auto Inv Totem)", description: "Wykryto moduł Auto Inv Totem w strukturze GUI Water Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "COMBAT/SpearSwap/openTime", name: "Water Client (SpearSwap)", description: "Wykryto moduł SpearSwap w strukturze GUI Water Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "COMBAT/Elytra Swap/openTime", name: "Water Client (Elytra Swap)", description: "Wykryto moduł Elytra Swap w strukturze GUI Water Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "COMBAT/Double Anchor/expand", name: "Water Client State (Double Anchor)", description: "Wykryto stan rozwinięcia modułu Double Anchor w Water Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "COMBAT/AutoDoubleHand/expand", name: "Water Client State (AutoDoubleHand)", description: "Wykryto stan rozwinięcia modułu AutoDoubleHand w Water Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "COMBAT/Auto Crystal/expand", name: "Water Client State (Auto Crystal)", description: "Wykryto stan rozwinięcia modułu Auto Crystal w Water Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "COMBAT/Auto Crystal/openTime", name: "Water Client (Auto Crystal)", description: "Detected Auto Crystal module in Water Client GUI structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "COMBAT/Double Anchor/openTime", name: "Water Client (Double Anchor)", description: "Detected Double Anchor module in Water Client GUI structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "COMBAT/AutoDoubleHand/openTime", name: "Water Client (AutoDoubleHand)", description: "Detected AutoDoubleHand module in Water Client GUI structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "COMBAT/Hover Totem/openTime", name: "Water Client (Hover Totem)", description: "Detected Hover Totem module in Water Client GUI structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "COMBAT/Anchor Macro/openTime", name: "Water Client (Anchor Macro)", description: "Detected Anchor Macro module in Water Client GUI structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "COMBAT/Mace Swap/openTime", name: "Water Client (Mace Swap)", description: "Detected Mace Swap module in Water Client GUI structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "COMBAT/Shield Breaker/openTime", name: "Water Client (Shield Breaker)", description: "Detected Shield Breaker module in Water Client GUI structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "COMBAT/Auto Inv Totem/openTime", name: "Water Client (Auto Inv Totem)", description: "Detected Auto Inv Totem module in Water Client GUI structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "COMBAT/SpearSwap/openTime", name: "Water Client (SpearSwap)", description: "Detected SpearSwap module in Water Client GUI structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "COMBAT/Elytra Swap/openTime", name: "Water Client (Elytra Swap)", description: "Detected Elytra Swap module in Water Client GUI structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "COMBAT/Double Anchor/expand", name: "Water Client State (Double Anchor)", description: "Detected Double Anchor module expand state in Water Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "COMBAT/AutoDoubleHand/expand", name: "Water Client State (AutoDoubleHand)", description: "Detected AutoDoubleHand module expand state in Water Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "COMBAT/Auto Crystal/expand", name: "Water Client State (Auto Crystal)", description: "Detected Auto Crystal module expand state in Water Client.", level: VerdictLevel::Detection },
 
         // --- VENGEANCE CLIENT (Fabric Ghost Client) ---
-        CheatPatternRule { pattern: "com/vengeance/vengeanceclient", name: "Vengeance Client Core Package", description: "Wykryto główny pakiet klasowy cheata Vengeance Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "com.vengeance.vengeanceclient", name: "Vengeance Client Core Package", description: "Wykryto odwołania klasowe do com.vengeance.vengeanceclient.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "VengeanceClient", name: "Vengeance Client Main Class", description: "Wykryto klasę główną VengeanceClient.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "vengeance-client.mixins.json", name: "Vengeance Client Mixin Config", description: "Wykryto plik konfiguracyjny mixinów cheata Vengeance Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "vengeance-auth.vercel.app", name: "Vengeance Client Auth Backend", description: "Wykryto adres serwera autoryzacji cheata Vengeance Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "assets/vengeance-client", name: "Vengeance Client Assets", description: "Wykryto zasoby graficzne i shadery cheata Vengeance Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "vengeance-client$keepSprintTail", name: "Vengeance Client KeepSprint Hook", description: "Wykryto wstrzyknięty hook KeepSprint cheata Vengeance Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "vengeance-client$doAttackInject", name: "Vengeance Client Attack Hook", description: "Wykryto wstrzyknięty hook ataku cheata Vengeance Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "vengeance-client$onRaycastStart", name: "Vengeance Client Raycast/Reach Hook", description: "Wykryto wstrzyknięty hook zasięgu (Raycast/Reach) cheata Vengeance Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "vengeance-client$onDrawEntityOutlines", name: "Vengeance Client ESP/Glow Hook", description: "Wykryto wstrzyknięty hook renderowania obrysów (ESP) cheata Vengeance Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "vengeance-client$sendPacketEventInject", name: "Vengeance Client Packet Hook", description: "Wykryto wstrzyknięty hook pakietowy cheata Vengeance Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "vengeance-client$ravenZHandleInputEvents", name: "Vengeance Client Input Hook", description: "Wykryto wstrzyknięty hook obsługi wejścia (Raven-Z base) w Vengeance Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "vengeance-client$modifyBlockBreakingSpeed", name: "Vengeance Client FastBreak Hook", description: "Wykryto wstrzyknięty hook przyspieszonego niszczenia bloków (Vengeance Client).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "vengeance-1.21", name: "Vengeance Client JAR Reference", description: "Wykryto odwołanie do pliku wykonywalnego vengeance-1.21 w pamięci.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com/vengeance/vengeanceclient", name: "Vengeance Client Core Package", description: "Detected core class package of Vengeance Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com.vengeance.vengeanceclient", name: "Vengeance Client Core Package", description: "Detected class references to com.vengeance.vengeanceclient.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "VengeanceClient", name: "Vengeance Client Main Class", description: "Detected main class VengeanceClient.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "vengeance-client.mixins.json", name: "Vengeance Client Mixin Config", description: "Detected mixin configuration file of Vengeance Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "vengeance-auth.vercel.app", name: "Vengeance Client Auth Backend", description: "Detected authentication server address of Vengeance Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "assets/vengeance-client", name: "Vengeance Client Assets", description: "Detected graphical assets and shaders of Vengeance Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "vengeance-client$keepSprintTail", name: "Vengeance Client KeepSprint Hook", description: "Detected injected KeepSprint hook of Vengeance Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "vengeance-client$doAttackInject", name: "Vengeance Client Attack Hook", description: "Detected injected attack hook of Vengeance Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "vengeance-client$onRaycastStart", name: "Vengeance Client Raycast/Reach Hook", description: "Detected injected Raycast/Reach hook of Vengeance Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "vengeance-client$onDrawEntityOutlines", name: "Vengeance Client ESP/Glow Hook", description: "Detected injected entity outline rendering (ESP) hook of Vengeance Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "vengeance-client$sendPacketEventInject", name: "Vengeance Client Packet Hook", description: "Detected injected packet hook of Vengeance Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "vengeance-client$ravenZHandleInputEvents", name: "Vengeance Client Input Hook", description: "Detected injected input handling hook (Raven-Z base) in Vengeance Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "vengeance-client$modifyBlockBreakingSpeed", name: "Vengeance Client FastBreak Hook", description: "Detected injected fast block-breaking hook (Vengeance Client).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "vengeance-1.21", name: "Vengeance Client JAR Reference", description: "Detected reference to vengeance-1.21 executable in memory.", level: VerdictLevel::Detection },
 
         // --- ASTRAL CLIENT (Epstein House / Fabric Ghost Client) ---
-        CheatPatternRule { pattern: "epstein_house/mixin", name: "Astral Client (Epstein House Package)", description: "Wykryto główny pakiet klasowy cheata Astral Client (epstein_house).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein_house.mixin", name: "Astral Client (Epstein House Package)", description: "Wykryto odwołania klasowe epstein_house cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein.client.mixins.json", name: "Astral Client Mixin Config", description: "Wykryto plik konfiguracyjny mixinów cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein.mixins.json", name: "Astral Client Mixin Config", description: "Wykryto plik konfiguracyjny mixinów cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein.accesswidener", name: "Astral Client AccessWidener", description: "Wykryto reguły AccessWidener cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein/fakelag_ghost", name: "Astral Client (FakeLag Module)", description: "Wykryto moduł FakeLag ghost w strukturze Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein/killaura_circle", name: "Astral Client (KillAura Circle)", description: "Wykryto renderer okręgu KillAura cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein/donut_chunk_finder", name: "Astral Client (Donut Chunk Finder)", description: "Wykryto moduł Donut Chunk Finder cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein/cluster_bypass_tracer", name: "Astral Client (Cluster Bypass Tracer)", description: "Wykryto tracer bypassu clusterów cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein/player_esp", name: "Astral Client (Player ESP)", description: "Wykryto moduł Player ESP cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein/player_tracer", name: "Astral Client (Player Tracer)", description: "Wykryto moduł Player Tracer cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein/storage_esp", name: "Astral Client (Storage ESP)", description: "Wykryto moduł Storage ESP cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein_house.mixin.client.FakeLagMixin", name: "Astral Client FakeLag Mixin", description: "Wykryto wstrzyknięty hook FakeLagMixin cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein_house.mixin.client.FreecamTickMixin", name: "Astral Client Freecam Mixin", description: "Wykryto wstrzyknięty hook FreecamTickMixin cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein_house.mixin.client.XrayBlockMixin", name: "Astral Client Xray Mixin", description: "Wykryto wstrzyknięty hook XrayBlockMixin cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein_house.mixin.client.SeeThroughWallsMixin", name: "Astral Client SeeThroughWalls Mixin", description: "Wykryto wstrzyknięty hook widzenia przez ściany (SeeThroughWalls) Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein_house.mixin.client.PacketFinderMixin", name: "Astral Client PacketFinder Mixin", description: "Wykryto wstrzyknięty hook PacketFinderMixin cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein_house.mixin.client.SignBypassMixin", name: "Astral Client SignBypass Mixin", description: "Wykryto wstrzyknięty hook SignBypassMixin cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein_house.mixin.client.SilentHomeChatMixin", name: "Astral Client SilentHome Mixin", description: "Wykryto hook ukrywania komend domowych (SilentHome) cheata Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein_house.mixin.client.DonutBalanceMixin", name: "Astral Client DonutSMP Exploit Mixin", description: "Wykryto hook balansu ekonomii DonutSMP w Astral Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein/hud_positions.cfg", name: "Astral Client Config File", description: "Wykryto odwołanie do pliku konfiguracyjnego epstein/hud_positions.cfg.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "epstein\\hud_positions.cfg", name: "Astral Client Config File", description: "Wykryto odwołanie do pliku konfiguracyjnego epstein\\hud_positions.cfg.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "handler$zbd000$epstein$hideCrosshairDuringFreeLook", name: "Astral Client FreeLook Hook", description: "Wykryto unikalną metodę wstrzykniętą (FreeLook) cheata Astral Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein_house/mixin", name: "Astral Client (Epstein House Package)", description: "Detected core class package of Astral Client cheat (epstein_house).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein_house.mixin", name: "Astral Client (Epstein House Package)", description: "Detected epstein_house class references of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein.client.mixins.json", name: "Astral Client Mixin Config", description: "Detected mixin configuration file of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein.mixins.json", name: "Astral Client Mixin Config", description: "Detected mixin configuration file of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein.accesswidener", name: "Astral Client AccessWidener", description: "Detected AccessWidener rules of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein/fakelag_ghost", name: "Astral Client (FakeLag Module)", description: "Detected FakeLag ghost module in Astral Client structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein/killaura_circle", name: "Astral Client (KillAura Circle)", description: "Detected KillAura circle renderer of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein/donut_chunk_finder", name: "Astral Client (Donut Chunk Finder)", description: "Detected Donut Chunk Finder module of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein/cluster_bypass_tracer", name: "Astral Client (Cluster Bypass Tracer)", description: "Detected cluster bypass tracer of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein/player_esp", name: "Astral Client (Player ESP)", description: "Detected Player ESP module of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein/player_tracer", name: "Astral Client (Player Tracer)", description: "Detected Player Tracer module of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein/storage_esp", name: "Astral Client (Storage ESP)", description: "Detected Storage ESP module of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein_house.mixin.client.FakeLagMixin", name: "Astral Client FakeLag Mixin", description: "Detected injected FakeLagMixin hook of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein_house.mixin.client.FreecamTickMixin", name: "Astral Client Freecam Mixin", description: "Detected injected FreecamTickMixin hook of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein_house.mixin.client.XrayBlockMixin", name: "Astral Client Xray Mixin", description: "Detected injected XrayBlockMixin hook of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein_house.mixin.client.SeeThroughWallsMixin", name: "Astral Client SeeThroughWalls Mixin", description: "Detected injected wall-vision (SeeThroughWalls) hook of Astral Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein_house.mixin.client.PacketFinderMixin", name: "Astral Client PacketFinder Mixin", description: "Detected injected PacketFinderMixin hook of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein_house.mixin.client.SignBypassMixin", name: "Astral Client SignBypass Mixin", description: "Detected injected SignBypassMixin hook of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein_house.mixin.client.SilentHomeChatMixin", name: "Astral Client SilentHome Mixin", description: "Detected SilentHome command-hiding hook of Astral Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein_house.mixin.client.DonutBalanceMixin", name: "Astral Client DonutSMP Exploit Mixin", description: "Detected DonutSMP economy balance hook in Astral Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein/hud_positions.cfg", name: "Astral Client Config File", description: "Detected reference to epstein/hud_positions.cfg configuration file.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "epstein\\hud_positions.cfg", name: "Astral Client Config File", description: "Detected reference to epstein\\hud_positions.cfg configuration file.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "handler$zbd000$epstein$hideCrosshairDuringFreeLook", name: "Astral Client FreeLook Hook", description: "Detected unique injected FreeLook method of Astral Client cheat.", level: VerdictLevel::Detection },
 
         // --- CALCIUM CLIENT (DClient / Fabric Ghost Client) ---
-        CheatPatternRule { pattern: "com/dclient/", name: "Calcium Client (DClient Package)", description: "Wykryto główny pakiet klasowy cheata Calcium Client (com/dclient).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "com.dclient.", name: "Calcium Client (DClient Package)", description: "Wykryto odwołania klasowe com.dclient cheata Calcium Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "com/dclient/DClient", name: "Calcium Client Core Class", description: "Wykryto główną klasę silnika cheata Calcium Client (DClient).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "com/dclient/client/DClientClient", name: "Calcium Client Runtime Class", description: "Wykryto klasę uruchomieniową DClientClient cheata Calcium.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "com/dclient/client/gui/ClickGui", name: "Calcium Client ClickGUI", description: "Wykryto interfejs graficzny ClickGui cheata Calcium Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "com/dclient/auth/AuthManager", name: "Calcium Client Auth Manager", description: "Wykryto menedżer autoryzacji AuthManager cheata Calcium Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dclient.client.mixins.json", name: "Calcium Client Mixin Config", description: "Wykryto plik konfiguracyjny mixinów cheata Calcium Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dclient.mixins.json", name: "Calcium Client Mixin Config", description: "Wykryto plik konfiguracyjny mixinów cheata Calcium Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dclient.accesswidener", name: "Calcium Client AccessWidener", description: "Wykryto reguły AccessWidener cheata Calcium Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dclient-config.json", name: "Calcium Client Config Reference", description: "Wykryto odwołanie do pliku konfiguracyjnego dclient-config.json.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dclient_friends.json", name: "Calcium Client Friends Config", description: "Wykryto odwołanie do konfiguracji znajomych dclient_friends.json.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Open DClient GUI", name: "Calcium Client GUI String", description: "Wykryto tekst wywołania GUI cheata Calcium Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "key.dclient.opengui", name: "Calcium Client Keybind", description: "Wykryto przypisanie klawisza otwierania GUI cheata Calcium Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "handler$zzd000$dclient$onHandleAccumulatedMovement", name: "Calcium Client Movement Hook", description: "Wykryto wstrzyknięty hook akumulacji ruchu cheata Calcium Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "handler$zzf000$dclient$onAttack", name: "Calcium Client Attack Hook", description: "Wykryto wstrzyknięty hook ataku cheata Calcium Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "handler$zzb000$dclient$onSendPosition", name: "Calcium Client Packet Hook", description: "Wykryto wstrzyknięty hook wysyłania pozycji pakietowej (Calcium Client).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "localvar$zza000$dclient$onGetNightVisionScale", name: "Calcium Client Fullbright Hook", description: "Wykryto wstrzyknięty hook Fullbright/NightVision cheata Calcium Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com/dclient/", name: "Calcium Client (DClient Package)", description: "Detected core class package of Calcium Client cheat (com/dclient).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com.dclient.", name: "Calcium Client (DClient Package)", description: "Detected com.dclient class references of Calcium Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com/dclient/DClient", name: "Calcium Client Core Class", description: "Detected core engine class of Calcium Client cheat (DClient).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com/dclient/client/DClientClient", name: "Calcium Client Runtime Class", description: "Detected DClientClient runtime class of Calcium cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com/dclient/client/gui/ClickGui", name: "Calcium Client ClickGUI", description: "Detected ClickGui graphical interface of Calcium Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com/dclient/auth/AuthManager", name: "Calcium Client Auth Manager", description: "Detected AuthManager authentication manager of Calcium Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dclient.client.mixins.json", name: "Calcium Client Mixin Config", description: "Detected mixin configuration file of Calcium Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dclient.mixins.json", name: "Calcium Client Mixin Config", description: "Detected mixin configuration file of Calcium Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dclient.accesswidener", name: "Calcium Client AccessWidener", description: "Detected AccessWidener rules of Calcium Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dclient-config.json", name: "Calcium Client Config Reference", description: "Detected reference to dclient-config.json configuration file.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dclient_friends.json", name: "Calcium Client Friends Config", description: "Detected reference to dclient_friends.json friends config.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Open DClient GUI", name: "Calcium Client GUI String", description: "Detected GUI invocation label of Calcium Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "key.dclient.opengui", name: "Calcium Client Keybind", description: "Detected GUI open keybind of Calcium Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "handler$zzd000$dclient$onHandleAccumulatedMovement", name: "Calcium Client Movement Hook", description: "Detected injected movement accumulation hook of Calcium Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "handler$zzf000$dclient$onAttack", name: "Calcium Client Attack Hook", description: "Detected injected attack hook of Calcium Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "handler$zzb000$dclient$onSendPosition", name: "Calcium Client Packet Hook", description: "Detected injected packet position send hook (Calcium Client).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "localvar$zza000$dclient$onGetNightVisionScale", name: "Calcium Client Fullbright Hook", description: "Detected injected Fullbright/NightVision hook of Calcium Client cheat.", level: VerdictLevel::Detection },
 
         // --- DQRKIS CLIENT (TrilliumSolutions / Target Mod) ---
-        CheatPatternRule { pattern: "Cracked by github.com/TrilliumSolutions", name: "Dqrkis Client Crack Banner", description: "Wykryto nagłówek crackera TrilliumSolutions cheata Dqrkis Client w pamięci JVM.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "github.com/TrilliumSolutions", name: "TrilliumSolutions Repository", description: "Wykryto odwołanie do repozytorium TrilliumSolutions w procesie javaw.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "I'm getting SS'ed", name: "Dqrkis Client Panic/SelfDestruct", description: "Wykryto moduł awaryjnego zacierania śladów przed Screenshare (I'm getting SS'ed) w Dqrkis Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Jumps when you take damage to reduce knockback.", name: "Dqrkis Client JumpReset Module", description: "Wykryto opis modułu redukcji odrzutu (JumpReset) cheata Dqrkis Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Undetectable Trident Fly. Requires Rain, RipTide", name: "Dqrkis Client TridentFly Exploit", description: "Wykryto opis modułu latania trójzębem (TridentFly) cheata Dqrkis Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "com/target/mod/compat/a/b/d/QuickStrike", name: "Dqrkis Client QuickStrike Module", description: "Wykryto klasę bojową QuickStrike w pakiecie com/target/mod/compat.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "com/target/mod/compat/a/b/d/cn$MacroState", name: "Dqrkis Client Macro Engine", description: "Wykryto silnik makr cn$MacroState w strukturze Dqrkis Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "com/target/mod/compat", name: "Dqrkis Client Package (com/target/mod)", description: "Wykryto wewnętrzny pakiet klasowy com/target/mod/compat cheata Dqrkis Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Cracked by github.com/TrilliumSolutions", name: "Dqrkis Client Crack Banner", description: "Detected TrilliumSolutions crack banner for Dqrkis Client cheat in JVM memory.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "github.com/TrilliumSolutions", name: "TrilliumSolutions Repository", description: "Detected reference to TrilliumSolutions repository in javaw process.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "I'm getting SS'ed", name: "Dqrkis Client Panic/SelfDestruct", description: "Detected emergency anti-screenshare panic/cleanup module (I'm getting SS'ed) in Dqrkis Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Jumps when you take damage to reduce knockback.", name: "Dqrkis Client JumpReset Module", description: "Detected JumpReset knockback-reduction module description of Dqrkis Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Undetectable Trident Fly. Requires Rain, RipTide", name: "Dqrkis Client TridentFly Exploit", description: "Detected TridentFly exploit module description of Dqrkis Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com/target/mod/compat/a/b/d/QuickStrike", name: "Dqrkis Client QuickStrike Module", description: "Detected QuickStrike combat class in com/target/mod/compat package.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com/target/mod/compat/a/b/d/cn$MacroState", name: "Dqrkis Client Macro Engine", description: "Detected cn$MacroState macro engine in Dqrkis Client structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com/target/mod/compat", name: "Dqrkis Client Package (com/target/mod)", description: "Detected internal com/target/mod/compat class package of Dqrkis Client cheat.", level: VerdictLevel::Detection },
 
         // --- ARGON / CORRUPT CLIENT (dev.lvstrng.argon) ---
-        CheatPatternRule { pattern: "dev/lvstrng/argon", name: "Argon / Corrupt Client Package (dev/lvstrng/argon)", description: "Wykryto główny pakiet klasowy cheata Argon / Corrupt Client (lvstrng).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dev.lvstrng.argon", name: "Argon / Corrupt Client Package (dev.lvstrng.argon)", description: "Wykryto odwołania klasowe dev.lvstrng.argon cheata Argon / Corrupt Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dev/lvstrng/argon/Argon", name: "Argon / Corrupt Client Core Class", description: "Wykryto klasę główną cheata Argon / Corrupt Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dev.lvstrng.argon.Argon", name: "Argon / Corrupt Client Full Identifier", description: "Wykryto pełny identyfikator klasy dev.lvstrng.argon.Argon w pamięci JVM.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Ldev/lvstrng/argon/Argon;", name: "Argon / Corrupt Client Class Signature", description: "Wykryto sygnaturę typu klasy Ldev/lvstrng/argon/Argon; w pamięci JVM.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dev/lvstrng/argon/Argon.class", name: "Argon / Corrupt Client Class File", description: "Wykryto plik klasy cheata Argon / Corrupt Client w pamięci JVM.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dev/lvstrng/argon/module/modules/client/SelfDestruct", name: "Argon / Corrupt Client SelfDestruct Module", description: "Wykryto moduł samozniszczenia (SelfDestruct) cheata Argon / Corrupt Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Argon |", name: "Argon / Corrupt Client Watermark", description: "Wykryto możliwy ciąg znaku wodnego HUD/tytułowego cheata Argon / Corrupt Client (wymaga weryfikacji).", level: VerdictLevel::Warning },
-        CheatPatternRule { pattern: "Corrupt Client", name: "Corrupt Client Identifier", description: "Wykryto identyfikator cheata Corrupt Client w pamięci JVM.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "CorruptClient", name: "Corrupt Client Core Class", description: "Wykryto klasę główną cheata Corrupt Client w procesie javaw.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev/lvstrng/argon", name: "Argon / Corrupt Client Package (dev/lvstrng/argon)", description: "Detected core class package of Argon / Corrupt Client cheat (lvstrng).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev.lvstrng.argon", name: "Argon / Corrupt Client Package (dev.lvstrng.argon)", description: "Detected dev.lvstrng.argon class references of Argon / Corrupt Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev/lvstrng/argon/Argon", name: "Argon / Corrupt Client Core Class", description: "Detected main class of Argon / Corrupt Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev.lvstrng.argon.Argon", name: "Argon / Corrupt Client Full Identifier", description: "Detected full class identifier dev.lvstrng.argon.Argon in JVM memory.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Ldev/lvstrng/argon/Argon;", name: "Argon / Corrupt Client Class Signature", description: "Detected class type signature Ldev/lvstrng/argon/Argon; in JVM memory.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev/lvstrng/argon/Argon.class", name: "Argon / Corrupt Client Class File", description: "Detected Argon / Corrupt Client class file in JVM memory.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev/lvstrng/argon/module/modules/client/SelfDestruct", name: "Argon / Corrupt Client SelfDestruct Module", description: "Detected SelfDestruct module of Argon / Corrupt Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Argon |", name: "Argon / Corrupt Client Watermark", description: "Detected possible HUD/title watermark string of Argon / Corrupt Client cheat (verification required).", level: VerdictLevel::Warning },
+        CheatPatternRule { pattern: "Corrupt Client", name: "Corrupt Client Identifier", description: "Detected Corrupt Client cheat identifier in JVM memory.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "CorruptClient", name: "Corrupt Client Core Class", description: "Detected Corrupt Client cheat core class in javaw process.", level: VerdictLevel::Detection },
 
         // --- NOXX CLIENT (Fabric Utility / Ghost Client) ---
-        CheatPatternRule { pattern: "com/example/NoxxClient", name: "Noxx Client Class (com/example/NoxxClient)", description: "Wykryto klasę główną cheata Noxx Client w procesie javaw.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "com.example.NoxxClient", name: "Noxx Client Package", description: "Wykryto pakiet klasowy cheata Noxx Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Noxx Client - A Minecraft utility client", name: "Noxx Client Description", description: "Wykryto opis cheata Noxx Client w pamięci JVM.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Noxx Client loading...", name: "Noxx Client Loader Log", description: "Wykryto procedurę ładowania cheata Noxx Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Noxx Client initializing...", name: "Noxx Client Init Log", description: "Wykryto procedurę inicjalizacji cheata Noxx Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Noxx Client initialized!", name: "Noxx Client Ready Log", description: "Wykryto potwierdzenie uruchomienia cheata Noxx Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Noxx-DiscordIPC", name: "Noxx Client Discord RPC", description: "Wykryto moduł integracji Discord cheata Noxx Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "background Noxx+", name: "Noxx Client Background Asset", description: "Wykryto unikalny zasób graficzny GUI cheata Noxx Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com/example/NoxxClient", name: "Noxx Client Class (com/example/NoxxClient)", description: "Detected main class of Noxx Client cheat in javaw process.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com.example.NoxxClient", name: "Noxx Client Package", description: "Detected class package of Noxx Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Noxx Client - A Minecraft utility client", name: "Noxx Client Description", description: "Detected Noxx Client cheat description in JVM memory.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Noxx Client loading...", name: "Noxx Client Loader Log", description: "Detected Noxx Client cheat loader routine.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Noxx Client initializing...", name: "Noxx Client Init Log", description: "Detected Noxx Client cheat initialization routine.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Noxx Client initialized!", name: "Noxx Client Ready Log", description: "Detected Noxx Client cheat startup confirmation.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Noxx-DiscordIPC", name: "Noxx Client Discord RPC", description: "Detected Discord RPC integration module of Noxx Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "background Noxx+", name: "Noxx Client Background Asset", description: "Detected unique GUI background asset of Noxx Client cheat.", level: VerdictLevel::Detection },
 
         // --- PULSE CLIENT (cc.pulse / cc/pulse) ---
-        CheatPatternRule { pattern: "cc/pulse/PulseClient", name: "Pulse Client Class (cc/pulse/PulseClient)", description: "Wykryto klasę główną cheata Pulse Client w pamięci JVM.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "cc.pulse.PulseClient", name: "Pulse Client Package", description: "Wykryto pakiet klasowy cheata Pulse Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Lcc/pulse/PulseClient;", name: "Pulse Client Class Signature", description: "Wykryto sygnaturę typu klasy cc/pulse/PulseClient w pamięci JVM.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "cc/pulse/PulseClient.class", name: "Pulse Client Class File", description: "Wykryto plik klasy cc/pulse/PulseClient.class w pamięci JVM.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "cc/pulse/PulseClient$$Lambda", name: "Pulse Client Lambda Hook", description: "Wykryto wygenerowane lambdy cheata Pulse Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Pulse Client Configs", name: "Pulse Client Config Directory", description: "Wykryto strukturę katalogu konfiguracyjnego Pulse Client Configs.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "getPulseEventBus", name: "Pulse Client EventBus Method", description: "Wykryto metodę szyny zdarzeń getPulseEventBus cheata Pulse Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "PulseEventBus", name: "Pulse Client EventBus Class", description: "Wykryto klasę szyny zdarzeń PulseEventBus cheata Pulse Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "\\Pulse\\profiles", name: "Pulse Client Profiles Path", description: "Wykryto ścieżkę profili Pulse\\profiles w pamięci JVM.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "cc/pulse/PulseClient", name: "Pulse Client Class (cc/pulse/PulseClient)", description: "Detected main class of Pulse Client cheat in JVM memory.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "cc.pulse.PulseClient", name: "Pulse Client Package", description: "Detected class package of Pulse Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Lcc/pulse/PulseClient;", name: "Pulse Client Class Signature", description: "Detected cc/pulse/PulseClient class type signature in JVM memory.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "cc/pulse/PulseClient.class", name: "Pulse Client Class File", description: "Detected cc/pulse/PulseClient.class file in JVM memory.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "cc/pulse/PulseClient$$Lambda", name: "Pulse Client Lambda Hook", description: "Detected generated lambdas of Pulse Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Pulse Client Configs", name: "Pulse Client Config Directory", description: "Detected Pulse Client Configs directory structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "getPulseEventBus", name: "Pulse Client EventBus Method", description: "Detected getPulseEventBus event bus method of Pulse Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "PulseEventBus", name: "Pulse Client EventBus Class", description: "Detected PulseEventBus event bus class of Pulse Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "\\Pulse\\profiles", name: "Pulse Client Profiles Path", description: "Detected Pulse\\profiles path in JVM memory.", level: VerdictLevel::Detection },
 
         // --- 22QQ CLIENT (Disguised as CubesWithoutBorders / Trojanized Mixins) ---
-        CheatPatternRule { pattern: "dev/kir/cubeswithoutborders/client/mixin/EndCrystalItemMixin", name: "22qq Client AutoCrystal Mixin", description: "Wykryto złośliwy mixin EndCrystalItem ukryty pod pakietem CubesWithoutBorders (22qq Client).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dev/kir/cubeswithoutborders/client/mixin/ClientPlayerInteractionManagerMixin", name: "22qq Client Interaction Mixin", description: "Wykryto złośliwy mixin menedżera interakcji gracza (Reach/FastBreak/HitCooldown) w CubesWithoutBorders (22qq Client).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dev/kir/cubeswithoutborders/client/mixin/ClientPlayerInteractionManagerAccessor", name: "22qq Client Interaction Accessor", description: "Wykryto akcesor interakcji bojowych ukryty pod CubesWithoutBorders (22qq Client).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dev/kir/cubeswithoutborders/client/mixin/ClientPlayerEntityMixin", name: "22qq Client Movement Mixin", description: "Wykryto mixin modyfikacji ruchu i fizyki gracza pod pakietem CubesWithoutBorders (22qq Client).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dev/kir/cubeswithoutborders/client/mixin/HandledScreenMixin", name: "22qq Client Inventory Mixin", description: "Wykryto mixin manipulacji GUI/ekwipunkiem (InvMove/AutoTotem) w CubesWithoutBorders (22qq Client).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dev/kir/cubeswithoutborders/client/mixin/MouseHandlerAccessor", name: "22qq Client Mouse/Click Accessor", description: "Wykryto akcesor sterownika myszy (TriggerBot/AutoClicker) w CubesWithoutBorders (22qq Client).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev/kir/cubeswithoutborders/client/mixin/EndCrystalItemMixin", name: "22qq Client AutoCrystal Mixin", description: "Detected malicious EndCrystalItem mixin hidden under CubesWithoutBorders package (22qq Client).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev/kir/cubeswithoutborders/client/mixin/ClientPlayerInteractionManagerMixin", name: "22qq Client Interaction Mixin", description: "Detected malicious player interaction manager mixin (Reach/FastBreak/HitCooldown) in CubesWithoutBorders (22qq Client).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev/kir/cubeswithoutborders/client/mixin/ClientPlayerInteractionManagerAccessor", name: "22qq Client Interaction Accessor", description: "Detected combat interaction accessor hidden under CubesWithoutBorders (22qq Client).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev/kir/cubeswithoutborders/client/mixin/ClientPlayerEntityMixin", name: "22qq Client Movement Mixin", description: "Detected player movement and physics modification mixin under CubesWithoutBorders package (22qq Client).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev/kir/cubeswithoutborders/client/mixin/HandledScreenMixin", name: "22qq Client Inventory Mixin", description: "Detected GUI/inventory manipulation mixin (InvMove/AutoTotem) in CubesWithoutBorders (22qq Client).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev/kir/cubeswithoutborders/client/mixin/MouseHandlerAccessor", name: "22qq Client Mouse/Click Accessor", description: "Detected mouse handler accessor (TriggerBot/AutoClicker) in CubesWithoutBorders (22qq Client).", level: VerdictLevel::Detection },
 
         // --- ECHO CLIENT (Fabric Ghost Client / DRM Loader) ---
-        CheatPatternRule { pattern: "hack/echo/client/Echo", name: "Echo Client Core Class", description: "Wykryto główną klasę hack/echo/client/Echo cheata Echo Client w pamięci JVM.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Lhack/echo/client/Echo;", name: "Echo Client Class Signature", description: "Wykryto deskryptor klasy Lhack/echo/client/Echo; cheata Echo Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Lhack/echo/client/features/Category;", name: "Echo Client Category Enum", description: "Wykryto enum kategorii modułów (Category) cheata Echo Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "hack/echo/client/features/", name: "Echo Client Features Package", description: "Wykryto strukturę modułów hack/echo/client/features cheata Echo Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Lhack/echo/client/chunk/BlockEspManager;", name: "Echo Client BlockESP Manager", description: "Wykryto menedżer prześwietlania bloków (BlockESP) cheata Echo Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Lhack/echo/client/spotify/SpotifyManager;", name: "Echo Client Spotify Manager", description: "Wykryto menedżer Spotify charakterystyczny dla cheata Echo Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Lhack/echo/client/friends/FriendManager;", name: "Echo Client Friend Manager", description: "Wykryto menedżer znajomych (FriendManager) cheata Echo Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dev.jadyen.drm.echo", name: "Echo Client DRM Loader Package", description: "Wykryto pakiet DRM/Loadera cheata Echo Client (dev.jadyen.drm.echo).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dev/jadyen/drm/echo", name: "Echo Client DRM Loader", description: "Wykryto ścieżkę DRM/Loadera dev/jadyen/drm/echo cheata Echo Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "hack/echo/client/Echo", name: "Echo Client Core Class", description: "Detected hack/echo/client/Echo core class of Echo Client cheat in JVM memory.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Lhack/echo/client/Echo;", name: "Echo Client Class Signature", description: "Detected Lhack/echo/client/Echo; class descriptor of Echo Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Lhack/echo/client/features/Category;", name: "Echo Client Category Enum", description: "Detected module category enum (Category) of Echo Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "hack/echo/client/features/", name: "Echo Client Features Package", description: "Detected hack/echo/client/features module structure of Echo Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Lhack/echo/client/chunk/BlockEspManager;", name: "Echo Client BlockESP Manager", description: "Detected BlockESP manager of Echo Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Lhack/echo/client/spotify/SpotifyManager;", name: "Echo Client Spotify Manager", description: "Detected Spotify manager characteristic of Echo Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Lhack/echo/client/friends/FriendManager;", name: "Echo Client Friend Manager", description: "Detected FriendManager of Echo Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev.jadyen.drm.echo", name: "Echo Client DRM Loader Package", description: "Detected DRM/Loader package of Echo Client cheat (dev.jadyen.drm.echo).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dev/jadyen/drm/echo", name: "Echo Client DRM Loader", description: "Detected dev/jadyen/drm/echo DRM/Loader path of Echo Client cheat.", level: VerdictLevel::Detection },
 
     // --- MERA CLIENT (Signatures requiring 100% combined match) ---
-        CheatPatternRule { pattern: "Mera Is A Fat Cunt", name: "Mera Client Identifier", description: "Wewnętrzny unikalny identyfikator cheata Mera Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Click Open", name: "Mera Client UI Trigger", description: "Wyzwalacz interfejsu cheata Mera Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Mera Is A Fat Cunt", name: "Mera Client Identifier", description: "Unique internal identifier of Mera Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Click Open", name: "Mera Client UI Trigger", description: "UI trigger string of Mera Client cheat.", level: VerdictLevel::Detection },
 
         // --- GRIM CLIENT ---
-        CheatPatternRule { pattern: "Lsixtwo/A;", name: "Grim Client Core Class", description: "Wykryto zaciemniony rdzeń cheata Grim Client (Lsixtwo/A;).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "sixtwo/G$rJ", name: "Grim Client Inner Class", description: "Wykryto klasę wewnętrzną cheata Grim Client (sixtwo/G$rJ).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "ignoreItemSlowdownInAiStep", name: "Grim Client NoSlowdown Mixin", description: "Wykryto wstrzyknięty hook NoSlowdown cheata Grim Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "ignoreSprintHunger", name: "Grim Client KeepSprint Mixin", description: "Wykryto wstrzyknięty hook ignorowania głodu przy sprincie (Grim Client).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "redirect$cgj000$showHitboxes", name: "Grim Client Hitbox Expander", description: "Wykryto wstrzyknięty hook renderera hitboxów cheata Grim Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "handler$cfp000$attackSprint", name: "Grim Client Sprint Attack Hook", description: "Wykryto wstrzyknięty hook ataku w biegu cheata Grim Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modifyExpressionValue$cfk000$rotationYRot", name: "Grim Client Silent Rotations", description: "Wykryto hook manipulacji rotacją gracza (AimAssist/Silent Rotations).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "redirect$cfk000$aiStepSetSprinting", name: "Grim Client AutoSprint", description: "Wykryto hook automatycznego sprintu cheata Grim Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "fixRotationDirection", name: "Grim Client Rotation Fixer", description: "Wykryto hook stabilizacji rotacji cheata Grim Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "mixin/EntityHitboxDebugRenderer", name: "Grim Client Hitbox Mixin", description: "Wykryto wstrzyknięty mixin debuggera hitboxów cheata Grim Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Sapphire LITE", name: "Sapphire LITE Clicker", description: "Wykryto autoclicker Sapphire LITE.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "DopeClicker", name: "DopeClicker", description: "Wykryto autoclicker DopeClicker.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "VROOMCLICKER", name: "VROOM Clicker", description: "Wykryto autoclicker VROOM.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Monolith Lite", name: "Monolith Lite", description: "Wykryto cheata Monolith Lite.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "UNICORN CLIENT", name: "Unicorn Client", description: "Wykryto klienta Unicorn.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "UwU Client", name: "UwU Client", description: "Wykryto ghost client UwU.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "dream-injector", name: "Dream Injector", description: "Wykryto wstrzykiwacz Dream Injector.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Cheat Engine.exe", name: "Cheat Engine Executable", description: "Wykryto odwołanie do pliku wykonywalnego Cheat Engine.exe.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Cheat Engine 7.", name: "Cheat Engine Version String", description: "Wykryto nagłówek wersji narzędzia Cheat Engine.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Lsixtwo/A;", name: "Grim Client Core Class", description: "Detected obfuscated core of Grim Client cheat (Lsixtwo/A;).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "sixtwo/G$rJ", name: "Grim Client Inner Class", description: "Detected inner class of Grim Client cheat (sixtwo/G$rJ).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "ignoreItemSlowdownInAiStep", name: "Grim Client NoSlowdown Mixin", description: "Detected injected NoSlowdown hook of Grim Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "ignoreSprintHunger", name: "Grim Client KeepSprint Mixin", description: "Detected injected sprint hunger bypass hook (Grim Client).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "redirect$cgj000$showHitboxes", name: "Grim Client Hitbox Expander", description: "Detected injected hitbox renderer hook of Grim Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "handler$cfp000$attackSprint", name: "Grim Client Sprint Attack Hook", description: "Detected injected sprint attack hook of Grim Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modifyExpressionValue$cfk000$rotationYRot", name: "Grim Client Silent Rotations", description: "Detected player rotation manipulation hook (AimAssist/Silent Rotations).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "redirect$cfk000$aiStepSetSprinting", name: "Grim Client AutoSprint", description: "Detected automatic sprint hook of Grim Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "fixRotationDirection", name: "Grim Client Rotation Fixer", description: "Detected rotation stabilization hook of Grim Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "mixin/EntityHitboxDebugRenderer", name: "Grim Client Hitbox Mixin", description: "Detected injected hitbox debug renderer mixin of Grim Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Sapphire LITE", name: "Sapphire LITE Clicker", description: "Detected Sapphire LITE autoclicker.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "DopeClicker", name: "DopeClicker", description: "Detected DopeClicker autoclicker.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "VROOMCLICKER", name: "VROOM Clicker", description: "Detected VROOM autoclicker.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Monolith Lite", name: "Monolith Lite", description: "Detected Monolith Lite cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "UNICORN CLIENT", name: "Unicorn Client", description: "Detected Unicorn client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "UwU Client", name: "UwU Client", description: "Detected UwU ghost client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "dream-injector", name: "Dream Injector", description: "Detected Dream Injector.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Cheat Engine.exe", name: "Cheat Engine Executable", description: "Detected reference to Cheat Engine.exe executable.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Cheat Engine 7.", name: "Cheat Engine Version String", description: "Detected Cheat Engine version header string.", level: VerdictLevel::Detection },
 
         // --- TRIGGERBOT & COMBAT SETTINGS ---
-        CheatPatternRule { pattern: "win32con.mouseevent", name: "Triggerbot / Clicker WinAPI", description: "Wykryto skryptową emulację myszy Win32 (win32con.mouseevent).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "win32con.mouse_event", name: "Triggerbot / Clicker WinAPI", description: "Wykryto skryptową emulację myszy Win32 (win32con.mouse_event).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "TriggerBot.class", name: "Combat: TriggerBot Class", description: "Wykryto klasę bojową TriggerBot.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Trigger-Bot.class", name: "Combat: Trigger-Bot Class", description: "Wykryto klasę bojową Trigger-Bot.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "TriggerBot.java", name: "Combat: TriggerBot Source", description: "Wykryto plik źródłowy TriggerBot.java.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/combat/TriggerBot", name: "Combat: TriggerBot Path", description: "Wykryto ścieżkę modułu TriggerBot.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/TriggerBot", name: "Combat: TriggerBot Path", description: "Wykryto ścieżkę modułu TriggerBot.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "module/TriggerBot", name: "Combat: TriggerBot Path", description: "Wykryto strukturę modułu TriggerBot.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "TriggerBot Delay", name: "Combat: TriggerBot Delay Setting", description: "Wykryto parametr opóźnienia modułu TriggerBot.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "TriggerBot CPS", name: "Combat: TriggerBot CPS Setting", description: "Wykryto parametr CPS modułu TriggerBot.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "TriggerBot Range", name: "Combat: TriggerBot Range Setting", description: "Wykryto parametr zasięgu modułu TriggerBot.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "TriggerBot Weapon Only", name: "Combat: TriggerBot Weapon Check", description: "Wykryto filtr broni modułu TriggerBot.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "triggerbot_delay", name: "Combat: TriggerBot Delay Config", description: "Wykryto konfigurację triggerbot_delay.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "triggerbot_cps", name: "Combat: TriggerBot CPS Config", description: "Wykryto konfigurację triggerbot_cps.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "TriggerHold.class", name: "Combat: TriggerHold Class", description: "Wykryto klasę bojową TriggerHold.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "TriggerHold Delay", name: "Combat: TriggerHold Delay Setting", description: "Wykryto parametr opóźnienia TriggerHold.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "win32con.mouseevent", name: "Triggerbot / Clicker WinAPI", description: "Detected scripted Win32 mouse emulation (win32con.mouseevent).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "win32con.mouse_event", name: "Triggerbot / Clicker WinAPI", description: "Detected scripted Win32 mouse emulation (win32con.mouse_event).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "TriggerBot.class", name: "Combat: TriggerBot Class", description: "Detected TriggerBot.class combat class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Trigger-Bot.class", name: "Combat: Trigger-Bot Class", description: "Detected Trigger-Bot.class combat class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "TriggerBot.java", name: "Combat: TriggerBot Source", description: "Detected TriggerBot.java source file reference.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/combat/TriggerBot", name: "Combat: TriggerBot Path", description: "Detected TriggerBot module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/TriggerBot", name: "Combat: TriggerBot Path", description: "Detected TriggerBot module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "module/TriggerBot", name: "Combat: TriggerBot Path", description: "Detected TriggerBot module structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "TriggerBot Delay", name: "Combat: TriggerBot Delay Setting", description: "Detected TriggerBot delay parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "TriggerBot CPS", name: "Combat: TriggerBot CPS Setting", description: "Detected TriggerBot CPS parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "TriggerBot Range", name: "Combat: TriggerBot Range Setting", description: "Detected TriggerBot range parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "TriggerBot Weapon Only", name: "Combat: TriggerBot Weapon Check", description: "Detected TriggerBot weapon-only filter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "triggerbot_delay", name: "Combat: TriggerBot Delay Config", description: "Detected triggerbot_delay configuration parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "triggerbot_cps", name: "Combat: TriggerBot CPS Config", description: "Detected triggerbot_cps configuration parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "TriggerHold.class", name: "Combat: TriggerHold Class", description: "Detected TriggerHold.class combat class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "TriggerHold Delay", name: "Combat: TriggerHold Delay Setting", description: "Detected TriggerHold delay parameter.", level: VerdictLevel::Detection },
 
         // --- COMBAT & MOVEMENT CHEAT MODULES ---
-        CheatPatternRule { pattern: "AimAssist.class", name: "Combat: AimAssist Class", description: "Wykryto skompilowaną klasę AimAssist.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Aim-Assist.class", name: "Combat: Aim-Assist Class", description: "Wykryto skompilowaną klasę Aim-Assist.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "AimAssist.java", name: "Combat: AimAssist Source", description: "Wykryto plik źródłowy AimAssist.java.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/combat/AimAssist", name: "Combat: AimAssist Path", description: "Wykryto ścieżkę modułu AimAssist.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/AimAssist", name: "Combat: AimAssist Path", description: "Wykryto ścieżkę modułu AimAssist.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "module/AimAssist", name: "Combat: AimAssist Module", description: "Wykryto strukturę modułu AimAssist.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "AimAssist Speed", name: "Combat: AimAssist Speed Setting", description: "Wykryto parametr prędkości AimAssist.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "AimAssist FOV", name: "Combat: AimAssist FOV Setting", description: "Wykryto parametr kąta widzenia (FOV) AimAssist.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "AimAssist Range", name: "Combat: AimAssist Range Setting", description: "Wykryto parametr zasięgu AimAssist.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "AimAssist Smooth", name: "Combat: AimAssist Smooth Setting", description: "Wykryto parametr wygładzania ruchu AimAssist.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "AimAssist Click Aim", name: "Combat: AimAssist Click Aim Setting", description: "Wykryto parametr celowania tylko przy kliknięciu.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Aim Assist Speed", name: "Combat: Aim Assist Speed Setting", description: "Wykryto parametr prędkości Aim Assist.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Aim Assist FOV", name: "Combat: Aim Assist FOV Setting", description: "Wykryto parametr FOV Aim Assist.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Aim Assist Range", name: "Combat: Aim Assist Range Setting", description: "Wykryto parametr zasięgu Aim Assist.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "aim_assist_speed", name: "Combat: AimAssist Speed Config", description: "Wykryto parametr konfiguracyjny aim_assist_speed.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "aim_assist_fov", name: "Combat: AimAssist FOV Config", description: "Wykryto parametr konfiguracyjny aim_assist_fov.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Reach Distance", name: "Combat: Reach Distance Setting", description: "Wykryto frazę konfiguracji zasięgu uderzenia (Reach Distance) – może pochodzić z cheata lub modu PvP HUD (wymaga weryfikacji).", level: VerdictLevel::Warning },
-        CheatPatternRule { pattern: "KeepSprint.class", name: "Movement: KeepSprint Class", description: "Wykryto skompilowaną klasę KeepSprint.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Keep-Sprint.class", name: "Movement: Keep-Sprint Class", description: "Wykryto skompilowaną klasę Keep-Sprint.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "KeepSprint.java", name: "Movement: KeepSprint Source", description: "Wykryto odwołanie do pliku KeepSprint.java.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/movement/KeepSprint", name: "Movement: KeepSprint Path", description: "Wykryto ścieżkę modułu KeepSprint.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/KeepSprint", name: "Movement: KeepSprint Path", description: "Wykryto ścieżkę modułu KeepSprint.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "KeepSprint Mode", name: "Movement: KeepSprint Mode Setting", description: "Wykryto parametr trybu KeepSprint.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "KeepSprint Chance", name: "Movement: KeepSprint Chance Setting", description: "Wykryto parametr szansy KeepSprint.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "FastPlace.class", name: "Utility: FastPlace Class", description: "Wykryto skompilowaną klasę FastPlace.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Fast-Place.class", name: "Utility: Fast-Place Class", description: "Wykryto skompilowaną klasę Fast-Place.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "FastPlace.java", name: "Utility: FastPlace Source", description: "Wykryto odwołanie do pliku FastPlace.java.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/player/FastPlace", name: "Utility: FastPlace Path", description: "Wykryto ścieżkę modułu FastPlace.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/FastPlace", name: "Utility: FastPlace Path", description: "Wykryto ścieżkę modułu FastPlace.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "FastPlace Delay", name: "Utility: FastPlace Delay Setting", description: "Wykryto parametr opóźnienia FastPlace.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "AutoWTap.class", name: "Movement: AutoWTap Class", description: "Wykryto klasę AutoWTap.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "AutoWTap.java", name: "Movement: AutoWTap Source", description: "Wykryto odwołanie do AutoWTap.java.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/movement/AutoWTap", name: "Movement: AutoWTap Path", description: "Wykryto ścieżkę modułu AutoWTap.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/combat/AutoWTap", name: "Movement: AutoWTap Path", description: "Wykryto ścieżkę modułu AutoWTap.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "WTap Delay", name: "Movement: WTap Delay Setting", description: "Wykryto parametr opóźnienia modułu WTap.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "W-Tap Delay", name: "Movement: W-Tap Delay Setting", description: "Wykryto parametr opóźnienia modułu W-Tap.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "wtap_delay", name: "Movement: WTap Delay Config", description: "Wykryto parametr konfiguracyjny wtap_delay.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "w-tap_delay", name: "Movement: W-Tap Delay Config", description: "Wykryto parametr konfiguracyjny w-tap_delay.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "WTap Chance", name: "Movement: WTap Chance Setting", description: "Wykryto parametr szansy modułu WTap.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "W-Tap Chance", name: "Movement: W-Tap Chance Setting", description: "Wykryto parametr szansy modułu W-Tap.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "wtap_chance", name: "Movement: WTap Chance Config", description: "Wykryto parametr konfiguracyjny wtap_chance.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "w-tap_chance", name: "Movement: W-Tap Chance Config", description: "Wykryto parametr konfiguracyjny w-tap_chance.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "WTap Mode", name: "Movement: WTap Mode Setting", description: "Wykryto parametr trybu modułu WTap.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "W-Tap Mode", name: "Movement: W-Tap Mode Setting", description: "Wykryto parametr trybu modułu W-Tap.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "WTapPacket", name: "Movement: WTap Packet Hook", description: "Wykryto pakietowy mechanizm WTapPacket.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "PacketWTap", name: "Movement: PacketWTap Hook", description: "Wykryto pakietowy mechanizm PacketWTap.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "AutoBlock.class", name: "Combat: AutoBlock Class", description: "Wykryto skompilowaną klasę AutoBlock.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Auto-Block.class", name: "Combat: Auto-Block Class", description: "Wykryto skompilowaną klasę Auto-Block.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "AutoBlock.java", name: "Combat: AutoBlock Source", description: "Wykryto plik źródłowy AutoBlock.java.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/combat/AutoBlock", name: "Combat: AutoBlock Path", description: "Wykryto ścieżkę modułu AutoBlock.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/AutoBlock", name: "Combat: AutoBlock Path", description: "Wykryto ścieżkę modułu AutoBlock.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "AutoBlock Mode", name: "Combat: AutoBlock Mode Setting", description: "Wykryto parametr trybu AutoBlock.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "AutoBlock Range", name: "Combat: AutoBlock Range Setting", description: "Wykryto parametr zasięgu AutoBlock.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Velocity Horizontal", name: "Combat: Horizontal Velocity Modifier", description: "Wykryto frazę modyfikatora odrzutu poziomego (Velocity Horizontal) – wymaga weryfikacji pod kątem modów PvP HUD / logów.", level: VerdictLevel::Warning },
-        CheatPatternRule { pattern: "Velocity Vertical", name: "Combat: Vertical Velocity Modifier", description: "Wykryto frazę modyfikatora odrzutu pionowego (Velocity Vertical) – wymaga weryfikacji pod kątem modów PvP HUD / logów.", level: VerdictLevel::Warning },
-        CheatPatternRule { pattern: "Reduce Knockback", name: "Combat: Anti-Knockback Setting", description: "Wykryto frazę redukcji odrzutu (Reduce Knockback) – wymaga weryfikacji pod kątem czatu / opisów gry.", level: VerdictLevel::Warning },
-        CheatPatternRule { pattern: "Expand Hitbox", name: "Combat: HitBox Expansion", description: "Wykryto moduł powiększania hitboxów przeciwników.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "SilentAura.class", name: "Combat: SilentAura Class", description: "Wykryto klasę SilentAura.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Silent-Aura.class", name: "Combat: Silent-Aura Class", description: "Wykryto klasę Silent-Aura.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "SilentAura.java", name: "Combat: SilentAura Source", description: "Wykryto plik źródłowy SilentAura.java.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/combat/SilentAura", name: "Combat: SilentAura Path", description: "Wykryto ścieżkę modułu SilentAura.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Silent Aura Mode", name: "Combat: Silent Aura Mode Setting", description: "Wykryto parametr trybu cichej aury.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Silent Aura Range", name: "Combat: Silent Aura Range Setting", description: "Wykryto parametr zasięgu cichej aury.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "InvMove.class", name: "Movement: InvMove Class", description: "Wykryto klasę InvMove.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "InvMove.java", name: "Movement: InvMove Source", description: "Wykryto plik źródłowy InvMove.java.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/movement/InvMove", name: "Movement: InvMove Path", description: "Wykryto ścieżkę modułu InvMove.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/InvMove", name: "Movement: InvMove Path", description: "Wykryto ścieżkę modułu InvMove.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "InvMove Mode", name: "Movement: InvMove Mode Setting", description: "Wykryto parametr trybu InvMove.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "ScaffoldWalk.class", name: "World: ScaffoldWalk Class", description: "Wykryto klasę ScaffoldWalk.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "ScaffoldWalk.java", name: "World: ScaffoldWalk Source", description: "Wykryto plik źródłowy ScaffoldWalk.java.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/movement/ScaffoldWalk", name: "World: ScaffoldWalk Path", description: "Wykryto ścieżkę modułu ScaffoldWalk.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/world/Scaffold", name: "World: Scaffold Path", description: "Wykryto ścieżkę modułu Scaffold.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "ScaffoldWalk Delay", name: "World: ScaffoldWalk Delay Setting", description: "Wykryto opóźnienie modułu ScaffoldWalk.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "AimAssist.class", name: "Combat: AimAssist Class", description: "Detected compiled AimAssist.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Aim-Assist.class", name: "Combat: Aim-Assist Class", description: "Detected compiled Aim-Assist.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "AimAssist.java", name: "Combat: AimAssist Source", description: "Detected AimAssist.java source file reference.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/combat/AimAssist", name: "Combat: AimAssist Path", description: "Detected AimAssist module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/AimAssist", name: "Combat: AimAssist Path", description: "Detected AimAssist module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "module/AimAssist", name: "Combat: AimAssist Module", description: "Detected AimAssist module structure.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "AimAssist Speed", name: "Combat: AimAssist Speed Setting", description: "Detected AimAssist speed parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "AimAssist FOV", name: "Combat: AimAssist FOV Setting", description: "Detected AimAssist field-of-view (FOV) parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "AimAssist Range", name: "Combat: AimAssist Range Setting", description: "Detected AimAssist range parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "AimAssist Smooth", name: "Combat: AimAssist Smooth Setting", description: "Detected AimAssist smoothing parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "AimAssist Click Aim", name: "Combat: AimAssist Click Aim Setting", description: "Detected AimAssist click-only aim parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Aim Assist Speed", name: "Combat: Aim Assist Speed Setting", description: "Detected Aim Assist speed parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Aim Assist FOV", name: "Combat: Aim Assist FOV Setting", description: "Detected Aim Assist FOV parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Aim Assist Range", name: "Combat: Aim Assist Range Setting", description: "Detected Aim Assist range parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "aim_assist_speed", name: "Combat: AimAssist Speed Config", description: "Detected aim_assist_speed configuration parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "aim_assist_fov", name: "Combat: AimAssist FOV Config", description: "Detected aim_assist_fov configuration parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Reach Distance", name: "Combat: Reach Distance Setting", description: "Detected Reach Distance configuration phrase - may originate from a cheat or a PvP HUD mod (verification required).", level: VerdictLevel::Warning },
+        CheatPatternRule { pattern: "KeepSprint.class", name: "Movement: KeepSprint Class", description: "Detected compiled KeepSprint.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Keep-Sprint.class", name: "Movement: Keep-Sprint Class", description: "Detected compiled Keep-Sprint.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "KeepSprint.java", name: "Movement: KeepSprint Source", description: "Detected KeepSprint.java file reference.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/movement/KeepSprint", name: "Movement: KeepSprint Path", description: "Detected KeepSprint module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/KeepSprint", name: "Movement: KeepSprint Path", description: "Detected KeepSprint module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "KeepSprint Mode", name: "Movement: KeepSprint Mode Setting", description: "Detected KeepSprint mode parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "KeepSprint Chance", name: "Movement: KeepSprint Chance Setting", description: "Detected KeepSprint chance parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "FastPlace.class", name: "Utility: FastPlace Class", description: "Detected compiled FastPlace.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Fast-Place.class", name: "Utility: Fast-Place Class", description: "Detected compiled Fast-Place.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "FastPlace.java", name: "Utility: FastPlace Source", description: "Detected FastPlace.java file reference.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/player/FastPlace", name: "Utility: FastPlace Path", description: "Detected FastPlace module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/FastPlace", name: "Utility: FastPlace Path", description: "Detected FastPlace module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "FastPlace Delay", name: "Utility: FastPlace Delay Setting", description: "Detected FastPlace delay parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "AutoWTap.class", name: "Movement: AutoWTap Class", description: "Detected AutoWTap.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "AutoWTap.java", name: "Movement: AutoWTap Source", description: "Detected AutoWTap.java reference.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/movement/AutoWTap", name: "Movement: AutoWTap Path", description: "Detected AutoWTap module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/combat/AutoWTap", name: "Movement: AutoWTap Path", description: "Detected AutoWTap module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "WTap Delay", name: "Movement: WTap Delay Setting", description: "Detected WTap delay parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "W-Tap Delay", name: "Movement: W-Tap Delay Setting", description: "Detected W-Tap delay parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "wtap_delay", name: "Movement: WTap Delay Config", description: "Detected wtap_delay configuration parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "w-tap_delay", name: "Movement: W-Tap Delay Config", description: "Detected w-tap_delay configuration parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "WTap Chance", name: "Movement: WTap Chance Setting", description: "Detected WTap chance parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "W-Tap Chance", name: "Movement: W-Tap Chance Setting", description: "Detected W-Tap chance parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "wtap_chance", name: "Movement: WTap Chance Config", description: "Detected wtap_chance configuration parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "w-tap_chance", name: "Movement: W-Tap Chance Config", description: "Detected w-tap_chance configuration parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "WTap Mode", name: "Movement: WTap Mode Setting", description: "Detected WTap mode parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "W-Tap Mode", name: "Movement: W-Tap Mode Setting", description: "Detected W-Tap mode parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "WTapPacket", name: "Movement: WTap Packet Hook", description: "Detected WTapPacket packet mechanism.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "PacketWTap", name: "Movement: PacketWTap Hook", description: "Detected PacketWTap packet mechanism.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "AutoBlock.class", name: "Combat: AutoBlock Class", description: "Detected compiled AutoBlock.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Auto-Block.class", name: "Combat: Auto-Block Class", description: "Detected compiled Auto-Block.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "AutoBlock.java", name: "Combat: AutoBlock Source", description: "Detected AutoBlock.java source file reference.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/combat/AutoBlock", name: "Combat: AutoBlock Path", description: "Detected AutoBlock module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/AutoBlock", name: "Combat: AutoBlock Path", description: "Detected AutoBlock module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "AutoBlock Mode", name: "Combat: AutoBlock Mode Setting", description: "Detected AutoBlock mode parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "AutoBlock Range", name: "Combat: AutoBlock Range Setting", description: "Detected AutoBlock range parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Velocity Horizontal", name: "Combat: Horizontal Velocity Modifier", description: "Detected horizontal knockback modifier phrase (Velocity Horizontal) - requires verification against PvP HUD mods / logs.", level: VerdictLevel::Warning },
+        CheatPatternRule { pattern: "Velocity Vertical", name: "Combat: Vertical Velocity Modifier", description: "Detected vertical knockback modifier phrase (Velocity Vertical) - requires verification against PvP HUD mods / logs.", level: VerdictLevel::Warning },
+        CheatPatternRule { pattern: "Reduce Knockback", name: "Combat: Anti-Knockback Setting", description: "Detected knockback reduction phrase (Reduce Knockback) - requires verification against chat / game descriptions.", level: VerdictLevel::Warning },
+        CheatPatternRule { pattern: "Expand Hitbox", name: "Combat: HitBox Expansion", description: "Detected opponent hitbox expansion module.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "SilentAura.class", name: "Combat: SilentAura Class", description: "Detected SilentAura.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Silent-Aura.class", name: "Combat: Silent-Aura Class", description: "Detected Silent-Aura.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "SilentAura.java", name: "Combat: SilentAura Source", description: "Detected SilentAura.java source file reference.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/combat/SilentAura", name: "Combat: SilentAura Path", description: "Detected SilentAura module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Silent Aura Mode", name: "Combat: Silent Aura Mode Setting", description: "Detected Silent Aura mode parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Silent Aura Range", name: "Combat: Silent Aura Range Setting", description: "Detected Silent Aura range parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "InvMove.class", name: "Movement: InvMove Class", description: "Detected InvMove.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "InvMove.java", name: "Movement: InvMove Source", description: "Detected InvMove.java source file reference.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/movement/InvMove", name: "Movement: InvMove Path", description: "Detected InvMove module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/InvMove", name: "Movement: InvMove Path", description: "Detected InvMove module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "InvMove Mode", name: "Movement: InvMove Mode Setting", description: "Detected InvMove mode parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "ScaffoldWalk.class", name: "World: ScaffoldWalk Class", description: "Detected ScaffoldWalk.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "ScaffoldWalk.java", name: "World: ScaffoldWalk Source", description: "Detected ScaffoldWalk.java source file reference.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/movement/ScaffoldWalk", name: "World: ScaffoldWalk Path", description: "Detected ScaffoldWalk module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/world/Scaffold", name: "World: Scaffold Path", description: "Detected Scaffold module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "ScaffoldWalk Delay", name: "World: ScaffoldWalk Delay Setting", description: "Detected ScaffoldWalk delay setting.", level: VerdictLevel::Detection },
 
         // --- ANTI-SCREESHARE & CLEANERS ---
-        CheatPatternRule { pattern: "SelfDestruct.class", name: "Anti-Forensics: SelfDestruct Class", description: "Wykryto skompilowaną klasę samozniszczenia (SelfDestruct.class).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Self-Destruct.class", name: "Anti-Forensics: Self-Destruct Class", description: "Wykryto skompilowaną klasę samozniszczenia (Self-Destruct.class).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "SelfDestruct.java", name: "Anti-Forensics: SelfDestruct Source", description: "Wykryto odwołanie do pliku źródłowego SelfDestruct.java.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/SelfDestruct", name: "Anti-Forensics: SelfDestruct Path", description: "Wykryto ścieżkę modułu samozniszczenia (modules/SelfDestruct).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modules/client/SelfDestruct", name: "Anti-Forensics: SelfDestruct Client Path", description: "Wykryto ścieżkę modułu samozniszczenia klienta.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "module/SelfDestruct", name: "Anti-Forensics: SelfDestruct Module Path", description: "Wykryto strukturę modułu samozniszczenia (module/SelfDestruct).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "module/Self-Destruct", name: "Anti-Forensics: Self-Destruct Module Path", description: "Wykryto strukturę modułu samozniszczenia (module/Self-Destruct).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "SelfDestruct Module", name: "Anti-Forensics: SelfDestruct Module", description: "Wykryto moduł samozniszczenia cheata w GUI/konfiguracji.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Self-Destruct Module", name: "Anti-Forensics: Self-Destruct Module", description: "Wykryto moduł samozniszczenia cheata w konfiguracji.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "SelfDestruct Mode", name: "Anti-Forensics: SelfDestruct Mode", description: "Wykryto parametr trybu samozniszczenia cheata.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "SelfDestruct Delay", name: "Anti-Forensics: SelfDestruct Delay", description: "Wykryto parametr opóźnienia procedury samozniszczenia cheata.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "SelfDestruct Key", name: "Anti-Forensics: SelfDestruct Key", description: "Wykryto przypisanie klawisza procedury samozniszczenia.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "self_destruct_key", name: "Anti-Forensics: SelfDestruct Key Config", description: "Wykryto parametr konfiguracyjny self_destruct_key.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "selfdestruct_key", name: "Anti-Forensics: SelfDestruct Key Config", description: "Wykryto parametr konfiguracyjny selfdestruct_key.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Destructed Succesfully", name: "Anti-Forensics: Destructed Artifact", description: "Wykryto potwierdzenie wykonania procedury zniszczenia cheata.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "String Cleaner", name: "Anti-Forensics: String Cleaner", description: "Wykryto narzędzie czyszczenia stringów z pamięci procesu.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "stringless client", name: "Anti-Forensics: Stringless Client", description: "Wykryto mechanizm ukrywania stringów (stringless client).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "cleanstrings.class", name: "Anti-Forensics: CleanStrings Class", description: "Wykryto klasę procedury zacierania śladów cleanstrings.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "CleanStrings Routine", name: "Anti-Forensics: CleanStrings Routine", description: "Wykryto procedurę zacierania śladów tekstowych w pamięci.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Unhook JVM", name: "Anti-Forensics: Unhook JVM", description: "Wykryto próbę odpięcia hooków JVM przed screenshare.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "SelfDestruct.class", name: "Anti-Forensics: SelfDestruct Class", description: "Detected compiled SelfDestruct.class anti-forensics class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Self-Destruct.class", name: "Anti-Forensics: Self-Destruct Class", description: "Detected compiled Self-Destruct.class anti-forensics class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "SelfDestruct.java", name: "Anti-Forensics: SelfDestruct Source", description: "Detected SelfDestruct.java source file reference.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/SelfDestruct", name: "Anti-Forensics: SelfDestruct Path", description: "Detected self-destruct module path (modules/SelfDestruct).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modules/client/SelfDestruct", name: "Anti-Forensics: SelfDestruct Client Path", description: "Detected client self-destruct module path.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "module/SelfDestruct", name: "Anti-Forensics: SelfDestruct Module Path", description: "Detected self-destruct module structure (module/SelfDestruct).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "module/Self-Destruct", name: "Anti-Forensics: Self-Destruct Module Path", description: "Detected self-destruct module structure (module/Self-Destruct).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "SelfDestruct Module", name: "Anti-Forensics: SelfDestruct Module", description: "Detected cheat self-destruct module in GUI/configuration.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Self-Destruct Module", name: "Anti-Forensics: Self-Destruct Module", description: "Detected cheat self-destruct module in configuration.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "SelfDestruct Mode", name: "Anti-Forensics: SelfDestruct Mode", description: "Detected cheat self-destruct mode parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "SelfDestruct Delay", name: "Anti-Forensics: SelfDestruct Delay", description: "Detected cheat self-destruct delay parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "SelfDestruct Key", name: "Anti-Forensics: SelfDestruct Key", description: "Detected self-destruct keybind setting.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "self_destruct_key", name: "Anti-Forensics: SelfDestruct Key Config", description: "Detected self_destruct_key configuration parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "selfdestruct_key", name: "Anti-Forensics: SelfDestruct Key Config", description: "Detected selfdestruct_key configuration parameter.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Destructed Succesfully", name: "Anti-Forensics: Destructed Artifact", description: "Detected confirmation message from cheat self-destruct routine.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "String Cleaner", name: "Anti-Forensics: String Cleaner", description: "Detected process memory string cleaner tool.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "stringless client", name: "Anti-Forensics: Stringless Client", description: "Detected string-hiding mechanism (stringless client).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "cleanstrings.class", name: "Anti-Forensics: CleanStrings Class", description: "Detected cleanstrings.class anti-forensics trace-clearing class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "CleanStrings Routine", name: "Anti-Forensics: CleanStrings Routine", description: "Detected memory text-trace clearing routine.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Unhook JVM", name: "Anti-Forensics: Unhook JVM", description: "Detected attempt to unhook JVM before a screenshare.", level: VerdictLevel::Detection },
 
         // --- GENERIC CHEAT ARCHITECTURE & FRAMEWORKS (0-day / Custom Clients) ---
-        CheatPatternRule { pattern: "me.darkmagician6.eventapi", name: "Generic Cheat Framework: DarkMagician6 EventAPI", description: "Wykryto uniwersalny framework zdarzeń (EventAPI) stosowany w większości cheatów.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "me/darkmagician6/eventapi", name: "Generic Cheat Framework: DarkMagician6 EventAPI", description: "Wykryto uniwersalny framework zdarzeń (EventAPI) stosowany w większości cheatów.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "me/zero/alpine", name: "Generic Cheat Framework: Alpine EventBus", description: "Wykryto framework szyny zdarzeń Alpine stosowany w zaawansowanych cheatach (Meteor/BleachHack).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "me.zero.alpine", name: "Generic Cheat Framework: Alpine EventBus", description: "Wykryto framework szyny zdarzeń Alpine stosowany w zaawansowanych cheatach (Meteor/BleachHack).", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "com/lukflug/panelstudio", name: "Generic Cheat GUI: PanelStudio", description: "Wykryto bibliotekę interfejsu PanelStudio używaną wyłącznie w cheatach do Minecrafta.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "com.lukflug.panelstudio", name: "Generic Cheat GUI: PanelStudio", description: "Wykryto bibliotekę interfejsu PanelStudio używaną wyłącznie w cheatach do Minecrafta.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "me.darkmagician6.eventapi", name: "Generic Cheat Framework: DarkMagician6 EventAPI", description: "Detected DarkMagician6 EventAPI framework commonly used in Minecraft cheats.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "me/darkmagician6/eventapi", name: "Generic Cheat Framework: DarkMagician6 EventAPI", description: "Detected DarkMagician6 EventAPI framework commonly used in Minecraft cheats.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "me/zero/alpine", name: "Generic Cheat Framework: Alpine EventBus", description: "Detected Alpine EventBus framework used in advanced cheats (Meteor/BleachHack).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "me.zero.alpine", name: "Generic Cheat Framework: Alpine EventBus", description: "Detected Alpine EventBus framework used in advanced cheats (Meteor/BleachHack).", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com/lukflug/panelstudio", name: "Generic Cheat GUI: PanelStudio", description: "Detected PanelStudio GUI library used exclusively in Minecraft cheats.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "com.lukflug.panelstudio", name: "Generic Cheat GUI: PanelStudio", description: "Detected PanelStudio GUI library used exclusively in Minecraft cheats.", level: VerdictLevel::Detection },
 
 
         // --- DOOMSDAY INJECTED CLASSES ---
-        CheatPatternRule { pattern: "net/java/f.class", name: "Doomsday Class (f.class)", description: "Wykryto wstrzykniętą klasę Doomsday net/java/f.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "net/java/g.class", name: "Doomsday Class (g.class)", description: "Wykryto wstrzykniętą klasę Doomsday net/java/g.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "net/java/h.class", name: "Doomsday Class (h.class)", description: "Wykryto wstrzykniętą klasę Doomsday net/java/h.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "net/java/i.class", name: "Doomsday Class (i.class)", description: "Wykryto wstrzykniętą klasę Doomsday net/java/i.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "net/java/k.class", name: "Doomsday Class (k.class)", description: "Wykryto wstrzykniętą klasę Doomsday net/java/k.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "net/java/l.class", name: "Doomsday Class (l.class)", description: "Wykryto wstrzykniętą klasę Doomsday net/java/l.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "net/java/m.class", name: "Doomsday Class (m.class)", description: "Wykryto wstrzykniętą klasę Doomsday net/java/m.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "net/java/r.class", name: "Doomsday Class (r.class)", description: "Wykryto wstrzykniętą klasę Doomsday net/java/r.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "net/java/s.class", name: "Doomsday Class (s.class)", description: "Wykryto wstrzykniętą klasę Doomsday net/java/s.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "net/java/t.class", name: "Doomsday Class (t.class)", description: "Wykryto wstrzykniętą klasę Doomsday net/java/t.class.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "net/java/y.class", name: "Doomsday Class (y.class)", description: "Wykryto wstrzykniętą klasę Doomsday net/java/y.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "net/java/f.class", name: "Doomsday Class (f.class)", description: "Detected injected Doomsday class net/java/f.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "net/java/g.class", name: "Doomsday Class (g.class)", description: "Detected injected Doomsday class net/java/g.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "net/java/h.class", name: "Doomsday Class (h.class)", description: "Detected injected Doomsday class net/java/h.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "net/java/i.class", name: "Doomsday Class (i.class)", description: "Detected injected Doomsday class net/java/i.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "net/java/k.class", name: "Doomsday Class (k.class)", description: "Detected injected Doomsday class net/java/k.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "net/java/l.class", name: "Doomsday Class (l.class)", description: "Detected injected Doomsday class net/java/l.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "net/java/m.class", name: "Doomsday Class (m.class)", description: "Detected injected Doomsday class net/java/m.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "net/java/r.class", name: "Doomsday Class (r.class)", description: "Detected injected Doomsday class net/java/r.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "net/java/s.class", name: "Doomsday Class (s.class)", description: "Detected injected Doomsday class net/java/s.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "net/java/t.class", name: "Doomsday Class (t.class)", description: "Detected injected Doomsday class net/java/t.class.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "net/java/y.class", name: "Doomsday Class (y.class)", description: "Detected injected Doomsday class net/java/y.class.", level: VerdictLevel::Detection },
 
         // --- EVHATE CLIENT (Fabric/Forge Ghost Client) ---
-        CheatPatternRule { pattern: "juxxl/evhate/compat/EvhateClientMixinPlugin", name: "Evhate Client Mixin Plugin", description: "Wykryto plugin wstrzykujący mixiny cheata Evhate Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "juxxl.evhate.compat.EvhateClientMixinPlugin", name: "Evhate Client Mixin Plugin (Dotted)", description: "Wykryto pakiet wstrzykujący cheata Evhate Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "Ljuxxl/evhate/Evhate;", name: "Evhate Client Core Descriptor", description: "Wykryto deskryptor klasy głównej cheata Evhate Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "juxxl/evhate/Evhate.class", name: "Evhate Client Main Class", description: "Wykryto skompilowaną klasę cheata Evhate Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "juxxl/evhate/Evhate$$Lambda", name: "Evhate Client Event Lambda", description: "Wykryto dynamiczne proxy lambdy obsługi zdarzeń Evhate Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "juxxl/evhate/compat/EvhateClientMixinPlugin", name: "Evhate Client Mixin Plugin", description: "Detected mixin injection plugin of Evhate Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "juxxl.evhate.compat.EvhateClientMixinPlugin", name: "Evhate Client Mixin Plugin (Dotted)", description: "Detected injection package of Evhate Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "Ljuxxl/evhate/Evhate;", name: "Evhate Client Core Descriptor", description: "Detected core class descriptor of Evhate Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "juxxl/evhate/Evhate.class", name: "Evhate Client Main Class", description: "Detected compiled class of Evhate Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "juxxl/evhate/Evhate$$Lambda", name: "Evhate Client Event Lambda", description: "Detected dynamic event-handler lambda proxy of Evhate Client.", level: VerdictLevel::Detection },
 
         // --- ORCHARD CLIENT (Fabric Ghost Client / Mixin Detours) ---
-        CheatPatternRule { pattern: "orchard_subversion", name: "Orchard Client Subversion", description: "Wykryto metadane wersji cheata Orchard Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "orchard_build", name: "Orchard Client Build", description: "Wykryto identyfikator buildu cheata Orchard Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "handler$bap000$orchard$", name: "Orchard Client Handler Hook", description: "Wykryto bytecode hook metody bojowej cheata Orchard Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "redirect$bal000$orchard$", name: "Orchard Client Redirect Hook", description: "Wykryto przekierowanie wywołania (redirect) cheata Orchard Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "modify$bde000$orchard$", name: "Orchard Client Modify Hook", description: "Wykryto modyfikację parametrów bytecode (modify) cheata Orchard Client.", level: VerdictLevel::Detection },
-        CheatPatternRule { pattern: "localvar$bdf000$orchard$", name: "Orchard Client LocalVar Hook", description: "Wykryto manipulację zmienną lokalną (localvar) cheata Orchard Client.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "orchard_subversion", name: "Orchard Client Subversion", description: "Detected version metadata of Orchard Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "orchard_build", name: "Orchard Client Build", description: "Detected build identifier of Orchard Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "handler$bap000$orchard$", name: "Orchard Client Handler Hook", description: "Detected combat method bytecode hook of Orchard Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "redirect$bal000$orchard$", name: "Orchard Client Redirect Hook", description: "Detected call redirection hook (redirect) of Orchard Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "modify$bde000$orchard$", name: "Orchard Client Modify Hook", description: "Detected bytecode parameter modification hook (modify) of Orchard Client cheat.", level: VerdictLevel::Detection },
+        CheatPatternRule { pattern: "localvar$bdf000$orchard$", name: "Orchard Client LocalVar Hook", description: "Detected local variable manipulation hook (localvar) of Orchard Client cheat.", level: VerdictLevel::Detection },
     ]
 }
 
@@ -2872,7 +2872,7 @@ fn scan_memory_strings(
                         last_progress_mb = current_mb;
                         on_mb(current_mb);
                         use std::io::Write;
-                        print!("\r    [>] Skanowanie pamięci Minecraft: {} MB...", current_mb);
+                        print!("\r    [>] Scanning Minecraft memory: {} MB...", current_mb);
                         let _ = std::io::stdout().flush();
                     }
 
@@ -2941,16 +2941,16 @@ fn scan_memory_strings(
 
                         if reported_rules.insert(rule.pattern.to_string()) {
                             let mut finding = ScanFinding::new(
-                                format!("Wykryto sygnaturę cheata: {}", rule.name),
+                                format!("Cheat Signature Detected: {}", rule.name),
                                 FindingCategory::MemoryInspection,
                                 rule.level,
                                 rule.description.to_string(),
                             )
-                            .with_evidence("Adres pamięci", format!("0x{:X}", target_ptr as usize + mat.start()))
-                            .with_evidence("Moduł / Cheat", rule.name.to_string());
+                            .with_evidence("Memory Address", format!("0x{:X}", target_ptr as usize + mat.start()))
+                            .with_evidence("Module / Cheat", rule.name.to_string());
 
                             if let Some(src) = rule.source {
-                                finding = finding.with_evidence("Źródło reguły", format!("Plik użytkownika: {}", src));
+                                finding = finding.with_evidence("Rule Source", format!("User file: {}", src));
                             }
                             report.add(finding);
                         }
@@ -2977,9 +2977,9 @@ fn scan_memory_strings(
                                         "Doomsday Client Injected (Bytecode Pattern)",
                                         FindingCategory::MemoryInspection,
                                         VerdictLevel::Detection,
-                                        "Wykryto unikalną sygnaturę bytecode wstrzykniętego cheata Doomsday.",
+                                        "Detected unique bytecode signature of injected Doomsday cheat.",
                                     )
-                                    .with_evidence("Adres pamięci", format!("0x{:X}", target_ptr as usize + mat.start()))
+                                    .with_evidence("Memory Address", format!("0x{:X}", target_ptr as usize + mat.start()))
                                     .with_evidence("Cheat", "Doomsday Client".to_string()),
                                 );
                             }
@@ -2993,13 +2993,13 @@ fn scan_memory_strings(
                             if reported_aob.insert(aob_rule.name) {
                                 report.add(
                                     ScanFinding::new(
-                                        format!("Wykryto sygnaturę bajtową (AOB): {}", aob_rule.name),
+                                        format!("Byte Pattern (AOB) Detected: {}", aob_rule.name),
                                         FindingCategory::MemoryInspection,
                                         aob_rule.level,
                                         aob_rule.description,
                                     )
-                                    .with_evidence("Adres pamięci", format!("0x{:X}", target_ptr as usize + offset))
-                                    .with_evidence("Typ modyfikacji", "Natywny hook / Trampolina kodu".to_string()),
+                                    .with_evidence("Memory Address", format!("0x{:X}", target_ptr as usize + offset))
+                                    .with_evidence("Modification Type", "Native hook / Code trampoline".to_string()),
                                 );
                             }
                         }
@@ -3015,21 +3015,21 @@ fn scan_memory_strings(
                                 let dedup_key = format!("{}:{}", m.namespace, m.rule_name);
                                 if reported_yara_rules.insert(dedup_key) {
                                     let desc = m.description.unwrap_or_else(|| {
-                                        "Pamięć procesu Minecrafta spełniła kryteria zaawansowanej analizy behawioralnej i sygnaturowej.".to_string()
+                                        "Minecraft process memory matched advanced behavioral and signature analysis criteria.".to_string()
                                     });
                                     let mut finding = ScanFinding::new(
-                                        format!("Detekcja sygnatury YARA: {}", m.rule_name),
+                                        format!("YARA Signature Detection: {}", m.rule_name),
                                         FindingCategory::MemoryInspection,
                                         m.level,
                                         desc,
                                     )
-                                    .with_evidence("Adres pamięci", format!("0x{:X}", target_ptr as usize))
-                                    .with_evidence("Reguła YARA", m.rule_name.clone());
+                                    .with_evidence("Memory Address", format!("0x{:X}", target_ptr as usize))
+                                    .with_evidence("YARA Rule", m.rule_name.clone());
 
                                     if m.is_custom {
-                                        finding = finding.with_evidence("Źródło reguły", "Własna reguła YARA (folder /rules/)".to_string());
+                                        finding = finding.with_evidence("Rule Source", "Custom YARA rule (/rules/ folder)".to_string());
                                     } else {
-                                        finding = finding.with_evidence("Kwalifikacja", "Heurystyka sygnaturowa JVM".to_string());
+                                        finding = finding.with_evidence("Classification", "JVM Signature Heuristic".to_string());
                                     }
                                     report.add(finding);
                                 }
@@ -3057,29 +3057,29 @@ fn scan_memory_strings(
         if doomsday_found_classes.len() >= 2 {
             report.add(
                 ScanFinding::new(
-                    "Doomsday Client Injected (Zestaw klas net/java)",
+                    "Doomsday Client Injected (net/java Class Set)",
                     FindingCategory::MemoryInspection,
                     VerdictLevel::Detection,
-                    format!("Wykryto {} wstrzykniętych klas cheata Doomsday (struktura net/java) w maszynie JVM.", doomsday_found_classes.len()),
+                    format!("Detected {} injected Doomsday cheat classes (net/java structure) in the JVM.", doomsday_found_classes.len()),
                 )
-                .with_evidence("Liczba wykrytych klas", doomsday_found_classes.len().to_string()),
+                .with_evidence("Detected Classes Count", doomsday_found_classes.len().to_string()),
             );
         } else if doomsday_found_classes.len() == 1 {
             report.add(
                 ScanFinding::new(
-                    "Podejrzany ślad wstrzykniętej klasy",
+                    "Suspicious Injected Class Trace",
                     FindingCategory::MemoryInspection,
                     VerdictLevel::Warning,
-                    "Wykryto podejrzaną pojedynczą klasę w pakiecie net/java w pamięci JVM.".to_string(),
+                    "Detected a suspicious single class in the net/java package in JVM memory.".to_string(),
                 )
-                .with_evidence("Liczba wykrytych klas", "1".to_string()),
+                .with_evidence("Detected Classes Count", "1".to_string()),
             );
         }
 
     // Check whether Mera Client cheat was detected (requirement: BOTH signatures must be present for Detection)
         evaluate_mera_client_signatures(&mera_click_open_matches, &mera_fat_cunt_matches, report);
 
-        print!("\r    [>] Zakończono: Przeskanowano {:.1} MB pamięci prywatnej procesu Minecraft.            \n", total_bytes_scanned as f64 / (1024.0 * 1024.0));
+        print!("\r    [>] Done: Scanned {:.1} MB of private Minecraft process memory.            \n", total_bytes_scanned as f64 / (1024.0 * 1024.0));
     }
 }
 
@@ -3098,35 +3098,35 @@ pub fn evaluate_mera_client_signatures(
             FindingCategory::MemoryInspection,
             VerdictLevel::Detection,
             format!(
-                "Wykryto obecność wstrzykniętego cheata Mera Client w pamięci JVM. Zidentyfikowano kompletny zestaw powiązanych sygnatur modułów klienta ({} trafień).",
+                "Detected injected Mera Client cheat in JVM memory. Identified complete set of correlated client module signatures ({} matches).",
                 fat_cunt_matches.len() + click_open_matches.len(),
             ),
         )
         .with_evidence("Cheat", "Mera Client".to_string())
-        .with_evidence("Status detekcji", "100% dopasowania (wszystkie sygnatury zgodne)".to_string())
-        .with_evidence("Liczba sygnatur UI", click_open_matches.len().to_string())
-        .with_evidence("Liczba sygnatur Core", fat_cunt_matches.len().to_string());
+        .with_evidence("Detection Status", "100% match (all signatures confirmed)".to_string())
+        .with_evidence("UI Signature Count", click_open_matches.len().to_string())
+        .with_evidence("Core Signature Count", fat_cunt_matches.len().to_string());
 
         if let Some(&first_fat) = fat_cunt_matches.first() {
-            finding = finding.with_evidence("Adres pamięci (Core)", format!("0x{:X}", first_fat));
+            finding = finding.with_evidence("Memory Address (Core)", format!("0x{:X}", first_fat));
         }
         if let Some(&first_click) = click_open_matches.first() {
-            finding = finding.with_evidence("Adres pamięci (UI)", format!("0x{:X}", first_click));
+            finding = finding.with_evidence("Memory Address (UI)", format!("0x{:X}", first_click));
         }
 
         report.add(finding);
     } else if !fat_cunt_matches.is_empty() {
         let mut finding = ScanFinding::new(
-            "Podejrzany znacznik Mera Client",
+            "Suspicious Mera Client Marker",
             FindingCategory::MemoryInspection,
             VerdictLevel::Warning,
-            "Wykryto w pamięci unikalny znacznik powiązany z Mera Client, lecz brak wyzwalacza UI. Wymagana weryfikacja screenshare.".to_string(),
+            "Detected a unique marker associated with Mera Client in memory without the UI trigger. Screenshare verification required.".to_string(),
         )
-        .with_evidence("Moduł / Cheat", "Mera Client".to_string())
-        .with_evidence("Liczba wystąpień", fat_cunt_matches.len().to_string());
+        .with_evidence("Module / Cheat", "Mera Client".to_string())
+        .with_evidence("Match Count", fat_cunt_matches.len().to_string());
 
         if let Some(&first_fat) = fat_cunt_matches.first() {
-            finding = finding.with_evidence("Adres pamięci", format!("0x{:X}", first_fat));
+            finding = finding.with_evidence("Memory Address", format!("0x{:X}", first_fat));
         }
 
         report.add(finding);
@@ -3155,7 +3155,7 @@ pub fn check_cheat_filesystem_artifacts(report: &mut ScanReport) {
                 "Astral Client Configuration Artifacts",
                 FindingCategory::MinecraftRuntime,
                 VerdictLevel::Detection,
-                "Wykryto katalog konfiguracyjny cheata Astral Client (epstein) w folderze .minecraft.",
+                "Detected Astral Client cheat configuration directory (epstein) in .minecraft.",
             )
             .with_evidence("Path", epstein_dir.to_string_lossy().to_string());
 
@@ -3179,7 +3179,7 @@ pub fn check_cheat_filesystem_artifacts(report: &mut ScanReport) {
                     "Marlow Client Configuration Directory",
                     FindingCategory::MinecraftRuntime,
                     VerdictLevel::Detection,
-                    "Wykryto katalog konfiguracyjny cheata Marlow Client (imnotcheatingyouare) w folderze .minecraft/config.",
+                    "Detected Marlow Client cheat configuration directory (imnotcheatingyouare) in .minecraft/config.",
                 )
                 .with_evidence("Path", marlow_cfg.to_string_lossy().to_string()),
             );
@@ -3193,7 +3193,7 @@ pub fn check_cheat_filesystem_artifacts(report: &mut ScanReport) {
                 "Calcium Client Configuration Artifacts",
                 FindingCategory::MinecraftRuntime,
                 VerdictLevel::Detection,
-                "Wykryto pliki konfiguracyjne cheata Calcium Client (dclient) w folderze .minecraft.",
+                "Detected Calcium Client cheat configuration files (dclient) in .minecraft.",
             );
             if dclient_cfg.exists() {
                 finding = finding.with_evidence("Config File", dclient_cfg.to_string_lossy().to_string());
@@ -3212,7 +3212,7 @@ pub fn check_cheat_filesystem_artifacts(report: &mut ScanReport) {
                     "Noxx Client Configuration Artifacts",
                     FindingCategory::MinecraftRuntime,
                     VerdictLevel::Detection,
-                    "Wykryto plik/katalog zasobów cheata Noxx Client (background Noxx+) w folderze .minecraft.",
+                    "Detected Noxx Client cheat asset file/directory (background Noxx+) in .minecraft.",
                 )
                 .with_evidence("Path", noxx_bg.to_string_lossy().to_string()),
             );
@@ -3226,7 +3226,7 @@ pub fn check_cheat_filesystem_artifacts(report: &mut ScanReport) {
                     "Pulse Client Configuration Directory",
                     FindingCategory::MinecraftRuntime,
                     VerdictLevel::Detection,
-                    "Wykryto folder konfiguracyjny/profilowy cheata Pulse Client (.minecraft/Pulse).",
+                    "Detected Pulse Client cheat configuration/profile directory (.minecraft/Pulse).",
                 )
                 .with_evidence("Path", pulse_dir.to_string_lossy().to_string()),
             );
@@ -3242,7 +3242,7 @@ pub fn check_cheat_filesystem_artifacts(report: &mut ScanReport) {
                     "Mera Client Configuration Directory",
                     FindingCategory::MinecraftRuntime,
                     VerdictLevel::Detection,
-                    "Wykryto folder konfiguracyjny/profilowy cheata Mera Client (.minecraft/Mera).",
+                    "Detected Mera Client cheat configuration/profile directory (.minecraft/Mera).",
                 )
                 .with_evidence("Path", actual.to_string_lossy().to_string()),
             );
@@ -3259,7 +3259,7 @@ pub fn check_cheat_filesystem_artifacts(report: &mut ScanReport) {
                             "Argon / Corrupt Client Configuration Artifacts",
                             FindingCategory::MinecraftRuntime,
                             VerdictLevel::Detection,
-                            format!("Wykryto folder konfiguracyjny/profilowy cheata Argon / Corrupt Client: {}", p.display()),
+                            format!("Detected Argon / Corrupt Client cheat configuration/profile directory: {}", p.display()),
                         )
                         .with_evidence("Path", p.to_string_lossy().to_string()),
                     );
@@ -3277,12 +3277,12 @@ pub fn check_java_dll_hijacking(mc: &MinecraftProcess, report: &mut ScanReport) 
             let lower_dir = exe_dir.to_string_lossy().to_lowercase();
             // Critical safeguard: never check Windows system directories
             if !lower_dir.starts_with(&sys_root) && !lower_dir.contains("\\system32") && !lower_dir.contains("\\syswow64") {
-                check_dir_for_proxy_dlls(exe_dir, report, "katalogu binarnym Javy (obok javaw.exe)");
+                check_dir_for_proxy_dlls(exe_dir, report, "Java binary directory (next to javaw.exe)");
                 if exe_dir.file_name().and_then(|n| n.to_str()) == Some("bin") {
                     if let Some(parent_dir) = exe_dir.parent() {
                         let lower_parent = parent_dir.to_string_lossy().to_lowercase();
                         if !lower_parent.starts_with(&sys_root) && !lower_parent.contains("\\system32") && !lower_parent.contains("\\syswow64") {
-                            check_dir_for_proxy_dlls(parent_dir, report, "katalogu nadrzędnym JRE/JDK");
+                            check_dir_for_proxy_dlls(parent_dir, report, "JRE/JDK parent directory");
                         }
                     }
                 }
@@ -3298,10 +3298,10 @@ pub fn check_minecraft_proxy_dlls(report: &mut ScanReport) {
     if let Ok(appdata) = std::env::var("APPDATA") {
         let mc_dir = std::path::Path::new(&appdata).join(".minecraft");
         if mc_dir.exists() {
-            check_dir_for_proxy_dlls(&mc_dir, report, "katalogu głównym .minecraft");
+            check_dir_for_proxy_dlls(&mc_dir, report, ".minecraft root directory");
             let bin_dir = mc_dir.join("bin");
             if bin_dir.exists() {
-                check_dir_for_proxy_dlls(&bin_dir, report, "katalogu .minecraft/bin");
+                check_dir_for_proxy_dlls(&bin_dir, report, ".minecraft/bin directory");
             }
         }
     }
@@ -3353,7 +3353,7 @@ fn check_dir_for_proxy_dlls(dir: &std::path::Path, report: &mut ScanReport, cont
                     FindingCategory::MinecraftRuntime,
                     VerdictLevel::Detection,
                     format!(
-                        "Wykryto niepodpisaną bibliotekę podszywającą się pod plik systemowy Windows '{}' w {} ({}), co stanowi technikę DLL Hijacking / Proxy DLL w celu automatycznego wstrzyknięcia cheata do procesu javaw.exe bez zewnętrznego injectora.",
+                        "Detected an unsigned library masquerading as Windows system file '{}' in {} ({}), indicative of DLL Hijacking / Proxy DLL injection into javaw.exe without an external injector.",
                         dll,
                         context_desc,
                         candidate.display()
@@ -3376,7 +3376,7 @@ fn check_dir_for_proxy_dlls(dir: &std::path::Path, report: &mut ScanReport, cont
                     FindingCategory::MinecraftRuntime,
                     VerdictLevel::Detection,
                     format!(
-                        "Wykryto plik biblioteki cheata '{}' w {} ({}).",
+                        "Detected cheat library file '{}' in {} ({}).",
                         dll,
                         context_desc,
                         candidate.display()
@@ -3834,8 +3834,8 @@ fn check_open_handles_to_minecraft(mc_pid: u32, report: &mut ScanReport) {
                             let access_desc = format!(
                                 "0x{:08X} (VM_WRITE: {}, VM_OPERATION: {})",
                                 access,
-                                if access & 0x0020 != 0 { "TAK" } else { "NIE" },
-                                if access & 0x0008 != 0 { "TAK" } else { "NIE" }
+                                if access & 0x0020 != 0 { "YES" } else { "NO" },
+                                if access & 0x0008 != 0 { "YES" } else { "NO" }
                             );
 
                             let mut finding = ScanFinding::new(
@@ -3851,11 +3851,11 @@ fn check_open_handles_to_minecraft(mc_pid: u32, report: &mut ScanReport) {
                             .with_evidence("Owner PID", owner_pid.to_string())
                             .with_evidence("Granted Access", access_desc)
                             .with_evidence("Minecraft PID", mc_pid.to_string())
-                            .with_evidence("Process Path", if owner_path.is_empty() { "Niedostępna".to_string() } else { owner_path })
-                            .with_evidence("Podpis cyfrowy Authenticode", if is_signed { "TAK (Prawidłowy podpis)".to_string() } else { "NIE (Brak ważnego certyfikatu wydawcy)".to_string() });
+                            .with_evidence("Process Path", if owner_path.is_empty() { "Unavailable".to_string() } else { owner_path })
+                            .with_evidence("Authenticode Signature", if is_signed { "YES (Valid signature)".to_string() } else { "NO (No valid publisher certificate)".to_string() });
 
                             if in_volatile_dir {
-                                finding = finding.with_evidence("Lokalizacja pliku", "Katalog ulotny (Pulpit/Pobrane/Temp) - wysokie podejrzenie podszywania się (Masquerading)".to_string());
+                                finding = finding.with_evidence("File Location", "Volatile directory (Desktop/Downloads/Temp) - high suspicion of masquerading".to_string());
                             }
 
                             report.add(finding);
@@ -3879,11 +3879,11 @@ fn check_open_handles_to_minecraft(mc_pid: u32, report: &mut ScanReport) {
                             .with_evidence("Owner PID", owner_pid.to_string())
                             .with_evidence("Granted Access", format!("0x{:08X} (PROCESS_VM_READ)", access))
                             .with_evidence("Minecraft PID", mc_pid.to_string())
-                            .with_evidence("Process Path", if owner_path.is_empty() { "Niedostępna".to_string() } else { owner_path })
-                            .with_evidence("Podpis cyfrowy Authenticode", if is_signed { "TAK (Prawidłowy podpis)".to_string() } else { "NIE (Brak ważnego certyfikatu wydawcy)".to_string() });
+                            .with_evidence("Process Path", if owner_path.is_empty() { "Unavailable".to_string() } else { owner_path })
+                            .with_evidence("Authenticode Signature", if is_signed { "YES (Valid signature)".to_string() } else { "NO (No valid publisher certificate)".to_string() });
 
                             if in_volatile_dir {
-                                finding = finding.with_evidence("Lokalizacja pliku", "Katalog ulotny (Pulpit/Pobrane/Temp) - wysokie podejrzenie zewnętrznego cheata".to_string());
+                                finding = finding.with_evidence("File Location", "Volatile directory (Desktop/Downloads/Temp) - high suspicion of external cheat".to_string());
                             }
 
                             report.add(finding);
@@ -4490,8 +4490,8 @@ mod tests {
 
     #[test]
     fn test_truncate_string_utf8_safe() {
-        let polish = "C:\\Users\\ŻółćŁódźŚwiętokrzyska\\AppData\\javaw.exe";
-        let truncated = truncate_string(polish, 14);
+        let utf8_path = "C:\\Users\\Üäöüéàçñß日本語\\AppData\\javaw.exe";
+        let truncated = truncate_string(utf8_path, 14);
         assert!(truncated.ends_with("..."));
         assert_eq!(truncated.chars().count(), 17);
     }

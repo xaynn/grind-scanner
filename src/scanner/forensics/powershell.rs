@@ -108,11 +108,11 @@ fn has_delete_command(tokens: &[&str]) -> bool {
 
 fn matched_forensic_delete_target(lower: &str) -> Option<&'static str> {
     const TARGETS: &[(&str, bool, &str)] = &[
-        ("prefetch", false, "Ręczne kasowanie plików pamięci podręcznej Windows Prefetch"),
-        ("usn", true, "Manipulacja lub kasowanie artefaktów NTFS USN Journal"),
-        ("amcache", false, "Ręczne kasowanie rejestru wykonań Windows Amcache"),
-        ("shimcache", false, "Manipulacja pamięcią podręczną AppCompat / Shimcache"),
-        ("eventlog", false, "Ręczne usuwanie dzienników zdarzeń Windows Event Log"),
+        ("prefetch", false, "Manual deletion of Windows Prefetch cache files"),
+        ("usn", true, "Manipulation or deletion of NTFS USN Journal artifacts"),
+        ("amcache", false, "Manual deletion of Windows Amcache execution registry"),
+        ("shimcache", false, "Manipulation of AppCompat / ShimCache cache"),
+        ("eventlog", false, "Manual deletion of Windows Event Log files"),
     ];
 
     for &(target, allow_suffix, reason) in TARGETS {
@@ -231,15 +231,15 @@ fn scan_single_history_file(
 
         // 1. Check for critical anti-forensics / tampering commands (Cleaners)
         let anti_forensic_reason: Option<&'static str> = if has_fsutil_usn_delete(&tokens) {
-            Some("Kasowanie dziennika plików NTFS USN Journal (Zacieranie śladów)")
+            Some("Deleting NTFS USN Journal (trace wiping)")
         } else if has_wevtutil_clear(&tokens) {
-            Some("Masowe czyszczenie dzienników zdarzeń Windows Event Log (wevtutil cl)")
+            Some("Mass clearing of Windows Event Logs (wevtutil cl)")
         } else if contains_word_boundary(&lower, "clear-eventlog", false) {
-            Some("Czyszczenie dzienników zdarzeń PowerShell (Clear-EventLog)")
+            Some("Clearing PowerShell Event Logs (Clear-EventLog)")
         } else if contains_word_boundary(&lower, "clear-recyclebin", false) {
-            Some("Opróżnianie Kosza systemowego z linii poleceń (Clear-RecycleBin)")
+            Some("Emptying Windows Recycle Bin from command line (Clear-RecycleBin)")
         } else if has_vssadmin_delete_shadows(&tokens) {
-            Some("Usuwanie kopii w tle woluminów VSS (vssadmin delete shadows)")
+            Some("Deleting Volume Shadow Copies (vssadmin delete shadows)")
         } else if has_delete_command(&tokens) {
             matched_forensic_delete_target(&lower)
         } else {
@@ -254,12 +254,12 @@ fn scan_single_history_file(
                         FindingCategory::TamperingAndAntiForensics,
                         VerdictLevel::Detection,
                         format!(
-                            "W historii konsoli PowerShell zidentyfikowano polecenie zacierania śladów: {}",
+                            "An anti-forensic command was identified in PowerShell console history: {}",
                             reason
                         ),
                     )
-                    .with_evidence("Zarejestrowane polecenie", evidence_cmd)
-                    .with_evidence("Ścieżka historii", history_path.to_string_lossy().to_string()),
+                    .with_evidence("Recorded Command", evidence_cmd)
+                    .with_evidence("History File Path", history_path.to_string_lossy().to_string()),
                 );
             }
             continue;
@@ -273,10 +273,10 @@ fn scan_single_history_file(
                         "PowerShell Session History Cleared (Clear-History)",
                         FindingCategory::WindowsForensics,
                         VerdictLevel::Information,
-                        "W historii konsoli PowerShell odnotowano użycie polecenia Clear-History (standardowe polecenie administracyjne / deweloperskie, może też służyć do czyszczenia sesji).",
+                        "PowerShell console history recorded use of Clear-History (a standard administrative/developer cmdlet that may also be used to clear session history).",
                     )
-                    .with_evidence("Zarejestrowane polecenie", evidence_cmd)
-                    .with_evidence("Ścieżka historii", history_path.to_string_lossy().to_string()),
+                    .with_evidence("Recorded Command", evidence_cmd)
+                    .with_evidence("History File Path", history_path.to_string_lossy().to_string()),
                 );
             }
             continue;
@@ -309,10 +309,10 @@ fn scan_single_history_file(
                         "Suspicious Execution / Download in PowerShell History",
                         FindingCategory::WindowsForensics,
                         VerdictLevel::Detection,
-                        "W historii poleceń PowerShell zarejestrowano wywołanie lub pobranie nieautoryzowanego oprogramowania.",
+                        "PowerShell command history recorded execution or download of unauthorized software.",
                     )
-                    .with_evidence("Zarejestrowane polecenie", evidence_cmd)
-                    .with_evidence("Ścieżka historii", history_path.to_string_lossy().to_string()),
+                    .with_evidence("Recorded Command", evidence_cmd)
+                    .with_evidence("History File Path", history_path.to_string_lossy().to_string()),
                 );
             }
             continue;
@@ -322,9 +322,9 @@ fn scan_single_history_file(
         if has_enc || (has_iex && has_web_fetch) {
             if reported_commands.insert(dedup_key) {
                 let reason = if has_enc {
-                    "Wykonanie zakodowanego polecenia Base64 (-EncodedCommand / -enc)"
+                    "Execution of Base64-encoded command (-EncodedCommand / -enc)"
                 } else {
-                    "Pobranie i natychmiastowe wykonanie skryptu w pamięci (Download Cradle + IEX / Invoke-Expression)"
+                    "Download and immediate in-memory script execution (Download Cradle + IEX / Invoke-Expression)"
                 };
                 report.add(
                     ScanFinding::new(
@@ -332,12 +332,12 @@ fn scan_single_history_file(
                         FindingCategory::TamperingAndAntiForensics,
                         VerdictLevel::Detection,
                         format!(
-                            "W historii konsoli PowerShell wykryto podejrzane wywołanie: {}.",
+                            "A suspicious invocation was detected in PowerShell console history: {}.",
                             reason
                         ),
                     )
-                    .with_evidence("Zarejestrowane polecenie", evidence_cmd)
-                    .with_evidence("Ścieżka historii", history_path.to_string_lossy().to_string()),
+                    .with_evidence("Recorded Command", evidence_cmd)
+                    .with_evidence("History File Path", history_path.to_string_lossy().to_string()),
                 );
             }
         } else if has_download_method || has_iex {
@@ -347,10 +347,10 @@ fn scan_single_history_file(
                         "Dynamic Script Execution / Download Primitive in PowerShell History",
                         FindingCategory::WindowsForensics,
                         VerdictLevel::Warning,
-                        "W historii konsoli PowerShell wykryto użycie prymitywu dynamicznego pobierania lub wykonywania kodu (DownloadString / DownloadFile / IEX / Invoke-Expression).",
+                        "PowerShell console history recorded use of a dynamic download or code execution primitive (DownloadString / DownloadFile / IEX / Invoke-Expression).",
                     )
-                    .with_evidence("Zarejestrowane polecenie", evidence_cmd)
-                    .with_evidence("Ścieżka historii", history_path.to_string_lossy().to_string()),
+                    .with_evidence("Recorded Command", evidence_cmd)
+                    .with_evidence("History File Path", history_path.to_string_lossy().to_string()),
                 );
             }
         }

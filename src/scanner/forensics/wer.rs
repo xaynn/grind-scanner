@@ -201,18 +201,18 @@ pub fn scan_wer_crash_reports(report: &mut ScanReport) {
                     if reported_entries.insert(format!("entry|{}", lower_name)) {
                         report.add(
                             ScanFinding::new(
-                                format!("Cheat Crash Artifact in Windows Error Reporting: {}", file_name),
+                                format!("Cheat Crash Artifact in Windows Error Reporting (WER): {}", file_name),
                                 FindingCategory::WindowsForensics,
                                 VerdictLevel::Detection,
                                 format!(
-                                    "Dziennik Windows Error Reporting zarejestrował awarię (crash) narzędzia powiązanego z cheatem ({}) w bieżącej sesji systemu ({}). Nawet po usunięciu pliku z dysku, system Windows zachował trwały ślad jego wykonania.",
+                                    "Windows Error Reporting recorded a crash of a cheat-associated tool ({}) in the current system session ({}). Even after file deletion, Windows retained a persistent trace of its execution.",
                                     kw, time_formatted
                                 ),
                             )
-                            .with_evidence("Ścieżka raportu WER", path.to_string_lossy().to_string())
-                            .with_evidence("Nazwa pliku / katalogu", file_name.clone())
-                            .with_evidence("Czas awarii w bieżącej sesji", time_formatted.clone())
-                            .with_evidence("Wykryty moduł", kw.to_string()),
+                            .with_evidence("WER Report Path", path.to_string_lossy().to_string())
+                            .with_evidence("File / Folder Name", file_name.clone())
+                            .with_evidence("Crash Timestamp", time_formatted.clone())
+                            .with_evidence("Matched Keyword", kw.to_string()),
                         );
                     }
                 }
@@ -241,14 +241,14 @@ pub fn scan_wer_crash_reports(report: &mut ScanReport) {
                                         FindingCategory::WindowsForensics,
                                         VerdictLevel::Detection,
                                         format!(
-                                            "Raport awarii Report.wer z bieżącej sesji wskazuje na sfałszowany proces systemowy '{}': {}.",
+                                            "A current-session Report.wer crash report points to a masqueraded system process '{}': {}.",
                                             fake_name, app_path
                                         ),
                                     )
-                                    .with_evidence("Ścieżka Report.wer", report_wer.to_string_lossy().to_string())
+                                    .with_evidence("Report.wer Path", report_wer.to_string_lossy().to_string())
                                     .with_evidence("AppPath", app_path.clone())
-                                    .with_evidence("Podszywanie pod proces", fake_name.to_string())
-                                    .with_evidence("Czas zdarzenia", time_formatted.clone()),
+                                    .with_evidence("Masqueraded As", fake_name.to_string())
+                                    .with_evidence("Event Timestamp", time_formatted.clone()),
                                 );
                             }
                         } else if let Some(kw) = find_matching_keyword(app_path, &cheat_keywords) {
@@ -259,14 +259,14 @@ pub fn scan_wer_crash_reports(report: &mut ScanReport) {
                                         FindingCategory::WindowsForensics,
                                         VerdictLevel::Detection,
                                         format!(
-                                            "Raport awarii Windows Error Reporting (Report.wer) z bieżącej sesji dotyczy aplikacji powiązanej z cheatem ({}): {}.",
+                                            "A current-session Windows Error Reporting (Report.wer) crash report references a cheat-associated application ({}): {}.",
                                             kw, app_path
                                         ),
                                     )
-                                    .with_evidence("Ścieżka Report.wer", report_wer.to_string_lossy().to_string())
+                                    .with_evidence("Report.wer Path", report_wer.to_string_lossy().to_string())
                                     .with_evidence("AppPath", app_path.clone())
-                                    .with_evidence("Czas zdarzenia", time_formatted.clone())
-                                    .with_evidence("Wykryte słowo kluczowe", kw.to_string()),
+                                    .with_evidence("Event Timestamp", time_formatted.clone())
+                                    .with_evidence("Matched Keyword", kw.to_string()),
                                 );
                             }
                         }
@@ -284,14 +284,14 @@ pub fn scan_wer_crash_reports(report: &mut ScanReport) {
                                         FindingCategory::WindowsForensics,
                                         VerdictLevel::Detection,
                                         format!(
-                                            "Raport awarii Report.wer z bieżącej sesji dotyczy podejrzanej aplikacji {} ({}).",
+                                            "A current-session Report.wer crash report references a suspicious application {} ({}).",
                                             app_name, kw
                                         ),
                                     )
-                                    .with_evidence("Ścieżka Report.wer", report_wer.to_string_lossy().to_string())
+                                    .with_evidence("Report.wer Path", report_wer.to_string_lossy().to_string())
                                     .with_evidence("AppName", app_name.clone())
-                                    .with_evidence("Czas zdarzenia", time_formatted.clone())
-                                    .with_evidence("Wykryte słowo kluczowe", kw.to_string()),
+                                    .with_evidence("Event Timestamp", time_formatted.clone())
+                                    .with_evidence("Matched Keyword", kw.to_string()),
                                 );
                             }
                         }
@@ -312,13 +312,13 @@ pub fn scan_wer_crash_reports(report: &mut ScanReport) {
                                     FindingCategory::WindowsForensics,
                                     VerdictLevel::Detection,
                                     format!(
-                                        "W liście załadowanych modułów raportu awarii Report.wer wykryto sfałszowany plik systemowy '{}': {}.",
+                                        "A masqueraded system binary '{}' was found in the loaded modules list of Report.wer: {}.",
                                         fake_name, module_path
                                     ),
                                 )
-                                .with_evidence("Ścieżka Report.wer", report_wer.to_string_lossy().to_string())
+                                .with_evidence("Report.wer Path", report_wer.to_string_lossy().to_string())
                                 .with_evidence("LoadedModule", module_path.clone())
-                                .with_evidence("Czas zdarzenia", time_formatted.clone()),
+                                .with_evidence("Event Timestamp", time_formatted.clone()),
                             );
                         }
                         continue;
@@ -332,7 +332,7 @@ pub fn scan_wer_crash_reports(report: &mut ScanReport) {
                                     format!("Minecraft Crash Report Linked to Cheat Module ({})", kw),
                                     FindingCategory::MinecraftRuntime,
                                     format!(
-                                        "W pliku raportu awarii Minecrafta (javaw.exe) z bieżącej sesji odnaleziono załadowany moduł cheata ({}): {}.",
+                                        "A cheat-associated loaded module ({}) was found in a current-session Minecraft (javaw.exe) crash report: {}.",
                                         kw, module_path
                                     ),
                                 )
@@ -341,7 +341,7 @@ pub fn scan_wer_crash_reports(report: &mut ScanReport) {
                                     format!("WER Crash Report Linked to Cheat Module ({})", kw),
                                     FindingCategory::WindowsForensics,
                                     format!(
-                                        "W raporcie awarii Report.wer z bieżącej sesji odnaleziono załadowany moduł powiązany z cheatem ({}): {}.",
+                                        "A cheat-associated loaded module ({}) was found in a current-session Report.wer crash report: {}.",
                                         kw, module_path
                                     ),
                                 )
@@ -349,10 +349,10 @@ pub fn scan_wer_crash_reports(report: &mut ScanReport) {
 
                             report.add(
                                 ScanFinding::new(title, category, VerdictLevel::Detection, desc)
-                                    .with_evidence("Ścieżka Report.wer", report_wer.to_string_lossy().to_string())
-                                    .with_evidence("Załadowany moduł (LoadedModule)", module_path.clone())
-                                    .with_evidence("Czas zdarzenia", time_formatted.clone())
-                                    .with_evidence("Wykryty moduł błędu", kw.to_string()),
+                                    .with_evidence("Report.wer Path", report_wer.to_string_lossy().to_string())
+                                    .with_evidence("Loaded Module (LoadedModule)", module_path.clone())
+                                    .with_evidence("Event Timestamp", time_formatted.clone())
+                                    .with_evidence("Matched Keyword", kw.to_string()),
                             );
                         }
                     }
@@ -389,14 +389,14 @@ pub fn scan_wer_crash_reports(report: &mut ScanReport) {
                                     category,
                                     VerdictLevel::Detection,
                                     format!(
-                                        "W sygnaturze awarii Report.wer ({}={}) z bieżącej sesji wykryto odwołanie do modułu cheata: {}.",
-                                        sig_key, sig_val, kw
+                                        "A reference to a cheat module ({}) was detected in a current-session Report.wer crash signature ({}={}).",
+                                        kw, sig_key, sig_val
                                     ),
                                 )
-                                .with_evidence("Ścieżka Report.wer", report_wer.to_string_lossy().to_string())
-                                .with_evidence("Pole sygnatury", format!("{}={}", sig_key, sig_val))
-                                .with_evidence("Czas zdarzenia", time_formatted.clone())
-                                .with_evidence("Wykryty moduł błędu", kw.to_string()),
+                                .with_evidence("Report.wer Path", report_wer.to_string_lossy().to_string())
+                                .with_evidence("WER Crash Parameter", format!("{}={}", sig_key, sig_val))
+                                .with_evidence("Event Timestamp", time_formatted.clone())
+                                .with_evidence("Matched Keyword", kw.to_string()),
                             );
                         }
                     }

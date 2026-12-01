@@ -42,7 +42,7 @@ pub struct RecycleBinRecord {
     pub in_current_session: bool,
 }
 
-/// Skanuje foldery Kosza systemowego ($Recycle.Bin) na wszystkich dyskach (A:-Z:)
+/// Scans Windows Recycle Bin ($Recycle.Bin) folders across all drives (A:-Z:)
 /// to detect deleted cheat executables, cleaners, and destructive scripts.
 pub fn scan_recycle_bin(report: &mut ScanReport) {
     let mut scanned_records = Vec::new();
@@ -94,26 +94,26 @@ pub fn scan_recycle_bin(report: &mut ScanReport) {
         if let Some(fake_name) = super::is_fake_system_executable(&rec.original_path) {
             if reported_paths.insert(norm_path.clone()) {
                 let del_time = super::format_filetime(rec.deletion_filetime)
-                    .unwrap_or_else(|| "Nieznany".to_string());
+                    .unwrap_or_else(|| "Unknown".to_string());
 
                 let mut finding = ScanFinding::new(
                     "Deleted Masqueraded Executable in Recycle Bin (Current Session)",
                     FindingCategory::TamperingAndAntiForensics,
                     VerdictLevel::Detection,
                     format!(
-                        "W Koszu systemowym ($Recycle.Bin) odnaleziono usunięty w bieżącej sesji plik podszywający się pod proces Windows: {}",
+                        "A file masquerading as a Windows system process was found deleted in the Recycle Bin ($Recycle.Bin) during the current session: {}",
                         rec.original_path
                     ),
                 )
-                .with_evidence("Oryginalna ścieżka", rec.original_path.clone())
-                .with_evidence("Podszywanie pod", fake_name.to_string())
-                .with_evidence("Czas usunięcia do Kosza", del_time)
-                .with_evidence("Sesja usunięcia", "Bieżąca sesja (PO starcie PC)".to_string());
+                .with_evidence("Original Path", rec.original_path.clone())
+                .with_evidence("Masqueraded As", fake_name.to_string())
+                .with_evidence("Deletion Timestamp", del_time)
+                .with_evidence("Deletion Session", "Current session (after PC boot)".to_string());
 
                 if rec.r_file_exists {
                     finding = finding.with_evidence(
                         "Payload ($R)",
-                        "Zachowany w Koszu (dostępny do analizy)".to_string(),
+                        "Preserved in Recycle Bin (available for inspection)".to_string(),
                     );
                 }
 
@@ -149,31 +149,31 @@ pub fn scan_recycle_bin(report: &mut ScanReport) {
         if let Some(trigger) = matched_trigger {
             if reported_paths.insert(norm_path.clone()) {
                 let del_time = super::format_filetime(rec.deletion_filetime)
-                    .unwrap_or_else(|| "Nieznany".to_string());
+                    .unwrap_or_else(|| "Unknown".to_string());
 
                 let mut finding = ScanFinding::new(
                     "Deleted Cheat / Cleaner in Current Session (Recycle Bin)",
                     FindingCategory::WindowsForensics,
                     VerdictLevel::Detection,
                     format!(
-                        "W Koszu systemowym ($Recycle.Bin) wykryto ślad usunięcia cheata lub narzędzia w bieżącej sesji: {}",
+                        "A cheat or cleaner deletion trace from the current session was found in the Recycle Bin ($Recycle.Bin): {}",
                         rec.original_path
                     ),
                 )
-                .with_evidence("Oryginalna ścieżka", rec.original_path.clone())
-                .with_evidence("Czas usunięcia do Kosza", del_time)
+                .with_evidence("Original Path", rec.original_path.clone())
+                .with_evidence("Deletion Timestamp", del_time)
                 .with_evidence(
-                    "Sesja usunięcia",
-                    "Bieżąca sesja (usunięty PO starcie PC tuż przed screensharem)".to_string(),
+                    "Deletion Session",
+                    "Current session (deleted after PC boot, prior to screenshare)".to_string(),
                 )
-                .with_evidence("Rozmiar pliku", format!("{} bajtów", rec.original_size))
-                .with_evidence("Metadane indexu", rec.i_file_path.to_string_lossy().to_string())
+                .with_evidence("File Size", format!("{} bytes", rec.original_size))
+                .with_evidence("Index Metadata ($I)", rec.i_file_path.to_string_lossy().to_string())
                 .with_evidence("Matched Keyword", trigger.to_string());
 
                 if rec.r_file_exists {
                     finding = finding.with_evidence(
                         "Payload ($R)",
-                        "Zachowany w Koszu (zawartość binarna nie została nadpisana)".to_string(),
+                        "Preserved in Recycle Bin (binary content not overwritten)".to_string(),
                     );
                 }
 
@@ -181,32 +181,32 @@ pub fn scan_recycle_bin(report: &mut ScanReport) {
             }
         } else if (is_mc_mod || is_cleaner_script) && reported_paths.insert(norm_path.clone()) {
             let del_time = super::format_filetime(rec.deletion_filetime)
-                .unwrap_or_else(|| "Nieznany".to_string());
+                .unwrap_or_else(|| "Unknown".to_string());
 
             let mut finding = ScanFinding::new(
                 "Suspicious File Deleted In Current Session (Recycle Bin)",
                 FindingCategory::WindowsForensics,
                 VerdictLevel::Warning,
                 format!(
-                    "Wykryto usunięcie modyfikacji lub skryptu do Kosza systemowego w bieżącej sesji: {}",
+                    "A mod or script was deleted to the Recycle Bin during the current session: {}",
                     rec.original_path
                 ),
             )
-            .with_evidence("Oryginalna ścieżka", rec.original_path.clone())
-            .with_evidence("Czas usunięcia do Kosza", del_time)
-            .with_evidence("Sesja usunięcia", "Bieżąca sesja (PO starcie PC)".to_string())
+            .with_evidence("Original Path", rec.original_path.clone())
+            .with_evidence("Deletion Timestamp", del_time)
+            .with_evidence("Deletion Session", "Current session (after PC boot)".to_string())
             .with_evidence(
-                "Typ pliku",
+                "File Type",
                 if is_mc_mod {
-                    "Modyfikacja Minecraft (.jar) usunięta z folderu mods"
+                    "Minecraft mod (.jar) deleted from mods folder"
                 } else {
-                    "Podejrzany skrypt czyszczący / wsadowy (.bat / .ps1)"
+                    "Suspicious cleaner / batch script (.bat / .ps1)"
                 }
                 .to_string(),
             );
 
             if rec.r_file_exists {
-                finding = finding.with_evidence("Payload ($R)", "Zachowany w Koszu".to_string());
+                finding = finding.with_evidence("Payload ($R)", "Preserved in Recycle Bin".to_string());
             }
 
             report.add(finding);

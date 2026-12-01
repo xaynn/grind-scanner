@@ -158,12 +158,12 @@ fn scan_map_network_drive_mru(report: &mut ScanReport) {
                             FindingCategory::WindowsForensics,
                             VerdictLevel::Information,
                             format!(
-                                "W historii kreatora mapowania dysków sieciowych Windows Explorer zarejestrowano udział: {}.",
+                                "Windows Explorer Map Network Drive history recorded network share: {}.",
                                 remote_path
                             ),
                         )
-                        .with_evidence("Litera/Klucz MRU", val_name)
-                        .with_evidence("Zdalny udział sieciowy (UNC)", remote_path),
+                        .with_evidence("MRU Key", val_name)
+                        .with_evidence("Remote Network Share (UNC)", remote_path),
                     );
                 }
             }
@@ -337,13 +337,13 @@ fn scan_vhdmp_events(report: &mut ScanReport) {
                 let event_id = extract_event_id(&xml_text);
                 let is_detach = event_id == Some(2);
                 let vhd_path = extract_vhd_path(&xml_text)
-                    .unwrap_or_else(|| "Plik wirtualnego dysku VHD".to_string());
+                    .unwrap_or_else(|| "Virtual Hard Disk (VHD) file".to_string());
                 let time_created = extract_vhd_time(&xml_text);
 
                 let mut is_current_session = false;
                 let mut time_str = time_created
                     .clone()
-                    .unwrap_or_else(|| "Nieznany".to_string());
+                    .unwrap_or_else(|| "Unknown".to_string());
 
                 if let Some(ref t_str) = time_created {
                     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t_str) {
@@ -369,14 +369,14 @@ fn scan_vhdmp_events(report: &mut ScanReport) {
                                 FindingCategory::TamperingAndAntiForensics,
                                 VerdictLevel::Detection,
                                 format!(
-                                    "Wykryto odmontowanie wirtualnego kontenera dyskowego (VHD/VHDX) w bieżącej sesji gry ({} o: {}). Technika ta służy do ukrywania cheatów na wirtualnym dysku i jego odłączania przed procedurą screenshare.",
+                                    "A virtual hard disk container (VHD/VHDX) was dismounted during the current session ({} at: {}). This technique is used to conceal cheats on a virtual disk and detach it prior to a screenshare.",
                                     vhd_path, time_str
                                 ),
                             )
-                            .with_evidence("Ścieżka pliku VHD", vhd_path.clone())
-                            .with_evidence("Czas odmontowania", time_str)
+                            .with_evidence("VHD File Path", vhd_path.clone())
+                            .with_evidence("Dismount Timestamp", time_str)
                             .with_evidence(
-                                "Zdarzenie",
+                                "Event",
                                 "Microsoft-Windows-VHDMP-Operational (Event ID 2 - Detach)".to_string(),
                             ),
                         );
@@ -391,13 +391,13 @@ fn scan_vhdmp_events(report: &mut ScanReport) {
                                 FindingCategory::WindowsForensics,
                                 VerdictLevel::Warning,
                                 format!(
-                                    "Zarejestrowano zamontowanie wirtualnego kontenera dyskowego (VHD/VHDX) w bieżącej sesji gry: {} (o: {}).",
+                                    "A virtual hard disk container (VHD/VHDX) was mounted during the current session: {} (at: {}).",
                                     vhd_path, time_str
                                 ),
                             )
-                            .with_evidence("Ścieżka pliku VHD", vhd_path)
-                            .with_evidence("Czas zamontowania", time_str)
-                            .with_evidence("Zdarzenie", evt_desc.to_string()),
+                            .with_evidence("VHD File Path", vhd_path)
+                            .with_evidence("Mount Timestamp", time_str)
+                            .with_evidence("Event", evt_desc.to_string()),
                         );
                     }
                 }
@@ -497,55 +497,55 @@ const KNOWN_VIRTUAL_DISK_DRIVERS: &[VirtualDiskDriverInfo] = &[
     VirtualDiskDriverInfo {
         driver_name: "imdisk.sys",
         software_name: "ImDisk Virtual Disk Driver",
-        threat_description: "Sterownik wirtualnego dysku RAM. Powszechnie używany do tworzenia ulotnych partycji pamięci operacyjnej do odpalania cheatów bez zapisu na dysku fizycznym.",
+        threat_description: "Virtual RAM disk driver. Commonly used to create volatile memory partitions for running cheats without writing to a physical disk.",
         verdict: VerdictLevel::Warning,
     },
     VirtualDiskDriverInfo {
         driver_name: "awealloc.sys",
         software_name: "ImDisk AWE Memory Allocator",
-        threat_description: "Komponent sterownika ImDisk alokujący pamięć fizyczną AWE dla dysku RAM.",
+        threat_description: "ImDisk driver component allocating AWE physical memory for a RAM disk.",
         verdict: VerdictLevel::Warning,
     },
     VirtualDiskDriverInfo {
         driver_name: "pramdisk.sys",
         software_name: "Primo Ramdisk",
-        threat_description: "Komercyjny sterownik dysku RAM używany do ukrywania plików cheatów w pamięci ulotnej.",
+        threat_description: "Commercial RAM disk driver used to conceal cheat files in volatile memory.",
         verdict: VerdictLevel::Warning,
     },
     VirtualDiskDriverInfo {
         driver_name: "osfmnt.sys",
         software_name: "OSFMount Virtual Disk",
-        threat_description: "Sterownik montowania obrazów dysków i wolumenów RAM w systemie Windows.",
+        threat_description: "Virtual disk image and RAM volume mounting driver for Windows.",
         verdict: VerdictLevel::Warning,
     },
     VirtualDiskDriverInfo {
         driver_name: "arsenalimage.sys",
         software_name: "Arsenal Image Mounter",
-        threat_description: "Sterownik montowania wirtualnych kontenerów i obrazów dysków w Windows.",
+        threat_description: "Virtual container and disk image mounting driver for Windows.",
         verdict: VerdictLevel::Warning,
     },
     VirtualDiskDriverInfo {
         driver_name: "veracrypt.sys",
         software_name: "VeraCrypt Container Driver",
-        threat_description: "Sterownik szyfrowanych wolumenów VeraCrypt. Używany do ukrywania cheatów w zaszyfrowanych plikach kontenerowych.",
+        threat_description: "VeraCrypt encrypted volume driver. Used to hide cheats inside encrypted container files.",
         verdict: VerdictLevel::Warning,
     },
     VirtualDiskDriverInfo {
         driver_name: "truecrypt.sys",
         software_name: "TrueCrypt Container Driver",
-        threat_description: "Sterownik szyfrowanych kontenerów dyskowych TrueCrypt.",
+        threat_description: "TrueCrypt encrypted disk container driver.",
         verdict: VerdictLevel::Warning,
     },
     VirtualDiskDriverInfo {
         driver_name: "shadow.sys",
         software_name: "Shadow Defender System Freezer",
-        threat_description: "Sterownik zamrażania dysku (Shadow Mode). Przekierowuje wszystkie zapisy dyskowe do RAM i cofa stan systemu po restarcie, zacierając ślady cheatów.",
+        threat_description: "Disk freezing driver (Shadow Mode). Redirects all disk writes to RAM and rolls back system state on reboot, wiping cheat traces.",
         verdict: VerdictLevel::Detection,
     },
     VirtualDiskDriverInfo {
         driver_name: "diskgo.sys",
         software_name: "Deep Freeze Kernel Driver",
-        threat_description: "Sterownik zamrażania partycji systemowej Deep Freeze.",
+        threat_description: "Deep Freeze system partition freezing kernel driver.",
         verdict: VerdictLevel::Detection,
     },
 ];
@@ -635,12 +635,12 @@ fn scan_ramdisk_and_virtual_drivers(report: &mut ScanReport) {
                             "Kernel Driver Enumeration Restricted (Admin Privileges Required)",
                             FindingCategory::WindowsForensics,
                             VerdictLevel::Information,
-                            "EnumDeviceDrivers zwróciło wyłącznie zerowe adresy bazowe (ochrona KASLR dla procesów bez uprawnień administratora). Uruchom skaner jako Administrator, aby w pełni przeskanować załadowane sterowniki dysków RAM i wirtualnych kontenerów.",
+                            "EnumDeviceDrivers returned all-zero base addresses (Windows KASLR restriction for non-Administrator processes). Run the scanner as Administrator to fully inspect loaded RAM disk and virtual container drivers.",
                         )
-                        .with_evidence("Zwrócona liczba wpisów", count.to_string())
+                        .with_evidence("Driver Entries Returned", count.to_string())
                         .with_evidence(
-                            "Przyczyna",
-                            "Brak uprawnień administratora (Medium Integrity KASLR restriction)".to_string(),
+                            "Reason",
+                            "Missing Administrator privileges (Medium Integrity KASLR restriction)".to_string(),
                         ),
                     );
                     return;
@@ -667,18 +667,18 @@ fn scan_ramdisk_and_virtual_drivers(report: &mut ScanReport) {
                             if base_name == info.driver_name {
                                 report.add(
                                     ScanFinding::new(
-                                        format!("Virtual Disk / Ramdisk Driver Active: {}", info.driver_name),
+                                        format!("Virtual Disk / RAMDisk Driver Active: {}", info.driver_name),
                                         FindingCategory::TamperingAndAntiForensics,
                                         info.verdict,
                                         format!(
-                                            "W jądrze Windows wykryto załadowany sterownik wirtualizacji dyskowej: {} ({}). {}",
+                                            "Loaded virtual disk kernel driver detected in Windows: {} ({}). {}",
                                             info.driver_name, info.software_name, info.threat_description
                                         ),
                                     )
-                                    .with_evidence("Sterownik jądra", info.driver_name.to_string())
-                                    .with_evidence("Oprogramowanie", info.software_name.to_string())
-                                    .with_evidence("Wektor zagrożenia", info.threat_description.to_string())
-                                    .with_evidence("Adres bazowy w ring0", format!("0x{:X}", driver_base as usize)),
+                                    .with_evidence("Kernel Driver", info.driver_name.to_string())
+                                    .with_evidence("Software", info.software_name.to_string())
+                                    .with_evidence("Threat Vector", info.threat_description.to_string())
+                                    .with_evidence("Kernel Base Address (Ring 0)", format!("0x{:X}", driver_base as usize)),
                                 );
                                 break;
                             }

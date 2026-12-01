@@ -109,7 +109,7 @@ fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > max_bytes {
         return Err(format!(
-            "plik przekracza maksymalny dozwolony rozmiar ({} B > {} B)",
+            "file exceeds maximum allowed size ({} B > {} B)",
             meta.len(),
             max_bytes
         ));
@@ -121,7 +121,7 @@ fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     handle.read_to_end(&mut buf).map_err(|e| e.to_string())?;
     if buf.len() as u64 > max_bytes {
         return Err(format!(
-            "plik przekracza maksymalny dozwolony rozmiar ({} B)",
+            "file exceeds maximum allowed size ({} B)",
             max_bytes
         ));
     }
@@ -195,14 +195,14 @@ impl CustomRulesManager {
                             }
                             Err(err) => {
                                 manager.syntax_errors.push(format!(
-                                    "Plik YARA {} nie jest poprawnym UTF-8: {}",
+                                    "YARA file {} is not valid UTF-8: {}",
                                     file_name, err
                                 ));
                             }
                         },
                         Err(err) => {
                             manager.syntax_errors.push(format!(
-                                "Nie można odczytać pliku YARA {}: {}",
+                                "Failed to read YARA file {}: {}",
                                 file_name, err
                             ));
                         }
@@ -223,7 +223,7 @@ impl CustomRulesManager {
                         }
                         Err(err) => {
                             manager.syntax_errors.push(format!(
-                                "Nie można odczytać pliku tekstowego {}: {}",
+                                "Failed to read text rule file {}: {}",
                                 file_name, err
                             ));
                         }
@@ -245,14 +245,14 @@ impl CustomRulesManager {
                             }
                             Err(err) => {
                                 manager.syntax_errors.push(format!(
-                                    "Plik JSON {} nie jest poprawnym UTF-8: {}",
+                                    "JSON file {} is not valid UTF-8: {}",
                                     file_name, err
                                 ));
                             }
                         },
                         Err(err) => {
                             manager.syntax_errors.push(format!(
-                                "Nie można odczytać pliku JSON {}: {}",
+                                "Failed to read JSON file {}: {}",
                                 file_name, err
                             ));
                         }
@@ -379,13 +379,13 @@ fn parse_string_rules_from_text(
         let name = if parts.len() > 1 && !parts[1].is_empty() {
             parts[1].to_string()
         } else {
-            format!("Własna sygnatura: {}", pattern)
+            format!("Custom Signature: {}", pattern)
         };
 
         let description = if parts.len() > 2 && !parts[2].is_empty() {
             parts[2].to_string()
         } else {
-            "Wykryto zdefiniowaną przez użytkownika sygnaturę tekstową w pamięci procesu gry.".to_string()
+            "Detected user-defined text signature in game process memory.".to_string()
         };
 
         let level = if parts.len() > 3 {
@@ -428,13 +428,13 @@ fn parse_json_rules(
                     .name
                     .map(|n| n.trim().to_string())
                     .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| format!("Własna sygnatura: {}", pattern));
+                    .unwrap_or_else(|| format!("Custom Signature: {}", pattern));
                 let desc = item
                     .description
                     .map(|d| d.trim().to_string())
                     .filter(|d| !d.is_empty())
                     .unwrap_or_else(|| {
-                        "Wykryto zdefiniowaną przez użytkownika sygnaturę JSON w pamięci procesu gry.".to_string()
+                        "Detected user-defined JSON signature in game process memory.".to_string()
                     });
                 let level = item
                     .level
@@ -463,13 +463,13 @@ fn parse_json_rules(
                             .name
                             .map(|n| n.trim().to_string())
                             .filter(|n| !n.is_empty())
-                            .unwrap_or_else(|| format!("Własna sygnatura: {}", pattern));
+                            .unwrap_or_else(|| format!("Custom Signature: {}", pattern));
                         let desc = item
                             .description
                             .map(|d| d.trim().to_string())
                             .filter(|d| !d.is_empty())
                             .unwrap_or_else(|| {
-                                "Wykryto zdefiniowaną przez użytkownika sygnaturę JSON w pamięci procesu gry.".to_string()
+                                "Detected user-defined JSON signature in game process memory.".to_string()
                             });
                         let level = item
                             .level
@@ -490,7 +490,7 @@ fn parse_json_rules(
                 }
                 Err(obj_err) => {
                     errors.push(format!(
-                        "Błąd składni pliku JSON {} (tablica: {}; pojedynczy obiekt: {}).",
+                        "JSON syntax error in {} (array: {}; single object: {}).",
                         source_file, array_err, obj_err
                     ));
                 }
@@ -629,15 +629,15 @@ To activate any template, simply remove the '.example' extension from its filena
 
     let example_path = rules_dir.join("example_rules.txt.example");
     if !example_path.exists() {
-        let example_content = r#"# Przykładowy plik własnych sygnatur stringowych.
-# Aby go aktywować, usuń rozszerzenie .example (zmień nazwę na np. custom_rules.txt).
+        let example_content = r#"# Example custom string signature rule file.
+# To activate it, remove the '.example' extension (e.g., rename to custom_rules.txt).
 
-# Prosty string do wyszukania w pamięci:
+# Simple string pattern to search for in process memory:
 # dev/mycustomclient/ClientMain
 
-# String z pełnym opisem i poziomem zagrożenia (Detection / Warning / Information):
-# com/custom/autoclicker | Custom Autoclicker Module | Wykryto moduł autoclickera | Detection
-# custom_hook.dll | Custom Hook DLL | Wykryto nieautoryzowaną bibliotekę hookującą | Warning
+# Pattern with custom metadata and verdict level (Detection / Warning / Information):
+# com/custom/autoclicker | Custom Autoclicker Module | Detected autoclicker module | Detection
+# custom_hook.dll | Custom Hook DLL | Detected unauthorized hooking library | Warning
 "#;
         let _ = fs::write(example_path, example_content);
     }
@@ -745,14 +745,14 @@ mod tests {
     #[test]
     fn test_parse_string_rules_from_text() {
         let sample = r#"
-            # To jest komentarz
+            # This is a comment
             // Also a comment
             
             dev/lvstrng/custom
-            com/cheat/Aimbot | Custom Aimbot | Wykryto moduł Aimbot | Detection
-            some/warning/string | Warning Module | Moduł ostrzegawczy | Warning
-            info_marker | Info Item | Informacja | Information
-            ab # Za krótki string (< 3 znaki), powinien zostać odrzucony
+            com/cheat/Aimbot | Custom Aimbot | Detected Aimbot module | Detection
+            some/warning/string | Warning Module | Warning module | Warning
+            info_marker | Info Item | Information item | Information
+            ab # Pattern too short (< 3 chars), should be ignored
         "#;
 
         let mut rules = Vec::new();
@@ -760,12 +760,12 @@ mod tests {
 
         assert_eq!(added, 4);
         assert_eq!(rules[0].pattern, "dev/lvstrng/custom");
-        assert_eq!(rules[0].name, "Własna sygnatura: dev/lvstrng/custom");
+        assert_eq!(rules[0].name, "Custom Signature: dev/lvstrng/custom");
         assert_eq!(rules[0].level, VerdictLevel::Detection);
 
         assert_eq!(rules[1].pattern, "com/cheat/Aimbot");
         assert_eq!(rules[1].name, "Custom Aimbot");
-        assert_eq!(rules[1].description, "Wykryto moduł Aimbot");
+        assert_eq!(rules[1].description, "Detected Aimbot module");
         assert_eq!(rules[1].level, VerdictLevel::Detection);
 
         assert_eq!(rules[2].level, VerdictLevel::Warning);
@@ -807,7 +807,7 @@ mod tests {
             {
                 "pattern": "dev/json/cheat",
                 "name": "JSON Cheat",
-                "description": "Opis",
+                "description": "Description",
                 "level": "Detection"
             },
             {

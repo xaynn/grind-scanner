@@ -261,11 +261,11 @@ fn scan_pca_file(log_path: &Path, reported_paths: &mut HashSet<String>, report: 
                     "Masqueraded System Process in Current Session (PcaSvc)",
                     FindingCategory::WindowsForensics,
                     VerdictLevel::Detection,
-                    format!("Dziennik usługi PcaSvc zarejestrował uruchomienie sfałszowanego procesu systemowego '{}' w bieżącej sesji: {}", fake_name, clean_path),
+                    format!("PcaSvc compatibility log recorded execution of a masqueraded system process '{}' in the current session: {}", fake_name, clean_path),
                 )
-                .with_evidence("Zarejestrowana ścieżka", clean_path.clone())
-                .with_evidence("Podszywanie pod proces", fake_name.to_string())
-                .with_evidence("Czas uruchomienia", time_evidence.unwrap_or_else(|| "Bieżąca sesja".to_string())),
+                .with_evidence("Recorded Path", clean_path.clone())
+                .with_evidence("Masqueraded As", fake_name.to_string())
+                .with_evidence("Execution Timestamp", time_evidence.unwrap_or_else(|| "Current session".to_string())),
             );
             continue;
         }
@@ -278,15 +278,15 @@ fn scan_pca_file(log_path: &Path, reported_paths: &mut HashSet<String>, report: 
                     "Deleted Cheat Executable Recorded in PcaSvc Log (Current Session)",
                     FindingCategory::TamperingAndAntiForensics,
                     VerdictLevel::Detection,
-                    "W dzienniku zgodności aplikacji Windows (PcaSvc) zidentyfikowano uruchomienie pliku cheata w bieżącej sesji, który został następnie usunięty z dysku.",
+                    "Windows Program Compatibility Assistant (PcaSvc) log recorded execution of a cheat binary in the current session that was subsequently deleted from disk.",
                 )
-                .with_evidence("Ścieżka pliku", clean_path.clone())
-                .with_evidence("Status pliku", "Usunięty z dysku w bieżącej sesji (Ślad anty-forensic)".to_string())
-                .with_evidence("Sesja", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string())
-                .with_evidence("Dziennik śledczy", log_path.to_string_lossy().to_string());
+                .with_evidence("File Path", clean_path.clone())
+                .with_evidence("Disk Status", "Deleted from disk in current session (Anti-Forensics trace)".to_string())
+                .with_evidence("Session Scope", "Current system session (since last PC boot)".to_string())
+                .with_evidence("Forensic Log", log_path.to_string_lossy().to_string());
 
                 if let Some(ref te) = time_evidence {
-                    finding = finding.with_evidence("Czas uruchomienia", te.clone());
+                    finding = finding.with_evidence("Execution Timestamp", te.clone());
                 }
 
                 report.add(finding);
@@ -295,15 +295,15 @@ fn scan_pca_file(log_path: &Path, reported_paths: &mut HashSet<String>, report: 
                     "Cheat Executable Recorded in PcaSvc Log (Current Session)",
                     FindingCategory::WindowsForensics,
                     VerdictLevel::Detection,
-                    "W dzienniku zgodności aplikacji Windows (PcaSvc) zarejestrowano uruchomienie programu wspomagającego w bieżącej sesji systemu.",
+                    "Windows Program Compatibility Assistant (PcaSvc) log recorded execution of a cheat program in the current system session.",
                 )
-                .with_evidence("Ścieżka pliku", clean_path.clone())
-                .with_evidence("Status pliku", "Plik obecny na dysku".to_string())
-                .with_evidence("Sesja", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string())
-                .with_evidence("Dziennik śledczy", log_path.to_string_lossy().to_string());
+                .with_evidence("File Path", clean_path.clone())
+                .with_evidence("Disk Status", "File present on disk".to_string())
+                .with_evidence("Session Scope", "Current system session (since last PC boot)".to_string())
+                .with_evidence("Forensic Log", log_path.to_string_lossy().to_string());
 
                 if let Some(ref te) = time_evidence {
-                    finding = finding.with_evidence("Czas uruchomienia", te.clone());
+                    finding = finding.with_evidence("Execution Timestamp", te.clone());
                 }
 
                 report.add(finding);
@@ -313,15 +313,15 @@ fn scan_pca_file(log_path: &Path, reported_paths: &mut HashSet<String>, report: 
                 "Deleted Volatile Executable in PcaSvc Log (Current Session)",
                 FindingCategory::WindowsForensics,
                 VerdictLevel::Information,
-                "W dzienniku PcaSvc odnotowano uruchomienie pliku z folderu tymczasowego w bieżącej sesji, który został później skasowany.",
+                "PcaSvc log recorded execution of a file from a volatile directory in the current session that was subsequently deleted.",
             )
-            .with_evidence("Ścieżka pliku", clean_path)
-            .with_evidence("Status pliku", "Usunięty z dysku w bieżącej sesji".to_string())
-            .with_evidence("Sesja", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string())
-            .with_evidence("Dziennik śledczy", log_path.to_string_lossy().to_string());
+            .with_evidence("File Path", clean_path)
+            .with_evidence("Disk Status", "Deleted from disk in current session".to_string())
+            .with_evidence("Session Scope", "Current system session (since last PC boot)".to_string())
+            .with_evidence("Forensic Log", log_path.to_string_lossy().to_string());
 
             if let Some(ref te) = time_evidence {
-                finding = finding.with_evidence("Czas uruchomienia", te.clone());
+                finding = finding.with_evidence("Execution Timestamp", te.clone());
             }
 
             report.add(finding);

@@ -272,7 +272,7 @@ fn parse_shimcache_entries(buffer: &[u8], report: &mut ScanReport) {
                 )
                 .with_evidence("Cached Executable Path", normalized.clone())
                 .with_evidence("Masqueraded As", fake_name.to_string())
-                .with_evidence("Session Scope", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string());
+                .with_evidence("Session Scope", "Current system session (since last PC boot)".to_string());
 
                 if let Some(ref mt) = mtime_str {
                     finding = finding.with_evidence("File Last Modified Time (ShimCache)", mt.clone());
@@ -297,13 +297,13 @@ fn parse_shimcache_entries(buffer: &[u8], report: &mut ScanReport) {
                         (
                             "Active Cheat Execution in Current Session (ShimCache)",
                             VerdictLevel::Detection,
-                            "Bieżąca sesja systemu (potwierdzona przez mtime / Prefetch)",
+                            "Current system session (corroborated by mtime / Prefetch)",
                         )
                     } else {
                         (
                             "Cheat Executable Recorded in ShimCache (Unverified Session / Historical mtime)",
                             VerdictLevel::Warning,
-                            "ShimCache przechowuje czas modyfikacji pliku (mtime), nie czas uruchomienia",
+                            "ShimCache records file last-modified time (mtime), not execution time",
                         )
                     };
 
@@ -349,7 +349,7 @@ fn parse_shimcache_entries(buffer: &[u8], report: &mut ScanReport) {
                     )
                     .with_evidence("Cached Executable Path", normalized.clone())
                     .with_evidence("Disk Status", "File deleted / missing (Self-destruct trace)".to_string())
-                    .with_evidence("Session Scope", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string());
+                    .with_evidence("Session Scope", "Current system session (since last PC boot)".to_string());
 
                     if let Some(ref mt) = mtime_str {
                         finding = finding.with_evidence("File Last Modified Time (ShimCache)", mt.clone());
@@ -368,7 +368,7 @@ fn parse_shimcache_entries(buffer: &[u8], report: &mut ScanReport) {
                         )
                         .with_evidence("Cached Executable Path", normalized.clone())
                         .with_evidence("Digital Signature", "None (Unsigned binary)".to_string())
-                        .with_evidence("Session Scope", "Bieżąca sesja systemu (od ostatniego startu PC)".to_string());
+                        .with_evidence("Session Scope", "Current system session (since last PC boot)".to_string());
 
                         if let Some(ref mt) = mtime_str {
                             finding = finding.with_evidence("File Last Modified Time (ShimCache)", mt.clone());

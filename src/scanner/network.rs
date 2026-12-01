@@ -342,13 +342,13 @@ pub fn scan_active_connections(report: &mut ScanReport) {
                                 FindingCategory::NetworkAndDns,
                                 VerdictLevel::Information,
                                 format!(
-                                    "Proces Minecrafta (PID: {}) utrzymuje aktywne połączenie IPC z Discord RPC (port: {}).",
+                                    "Minecraft process (PID: {}) maintains an active IPC connection to Discord RPC (port: {}).",
                                     row.owning_pid, remote_port
                                 ),
                             )
-                            .with_evidence("PID procesu", row.owning_pid.to_string())
-                            .with_evidence("Lokalny port", local_port.to_string())
-                            .with_evidence("Zdalny port RPC", remote_port.to_string()),
+                            .with_evidence("Process PID", row.owning_pid.to_string())
+                            .with_evidence("Local Port", local_port.to_string())
+                            .with_evidence("Remote RPC Port", remote_port.to_string()),
                         );
                     } else if remote_ip.is_loopback() && remote_port != 25565 && remote_port != 0 {
                         let is_launcher_ipc = brand.contains("Feather")
@@ -367,14 +367,14 @@ pub fn scan_active_connections(report: &mut ScanReport) {
                                     FindingCategory::NetworkAndDns,
                                     VerdictLevel::Information,
                                     format!(
-                                        "Proces {} (PID: {}) utrzymuje lokalne połączenie IPC (localhost:{}:{}). Jest to standardowa komunikacja launchera (np. czat, skiny, status).",
+                                        "{} process (PID: {}) maintains a local IPC connection (localhost:{}:{}). This is standard launcher communication (e.g. chat, cosmetics, status).",
                                         brand, row.owning_pid, remote_ip, remote_port
                                     ),
                                 )
-                                .with_evidence("PID procesu", row.owning_pid.to_string())
-                                .with_evidence("Klient", brand.clone())
-                                .with_evidence("Lokalny adres", format!("{}:{}", local_ip, local_port))
-                                .with_evidence("Adres docelowy", format!("{}:{}", remote_ip, remote_port)),
+                                .with_evidence("Process PID", row.owning_pid.to_string())
+                                .with_evidence("Client", brand.clone())
+                                .with_evidence("Local Address", format!("{}:{}", local_ip, local_port))
+                                .with_evidence("Remote Address", format!("{}:{}", remote_ip, remote_port)),
                             );
                         } else {
                             report.add(
@@ -383,13 +383,13 @@ pub fn scan_active_connections(report: &mut ScanReport) {
                                     FindingCategory::NetworkAndDns,
                                     VerdictLevel::Warning,
                                     format!(
-                                        "Proces Minecrafta (PID: {}) komunikuje się z lokalną usługą (localhost:{}:{}). Może to wskazywać na injector komunikujący się przez WebSockets/HTTP.",
+                                        "Minecraft process (PID: {}) is communicating with a local service (localhost:{}:{}). This may indicate an injector communicating over WebSockets/HTTP.",
                                         row.owning_pid, remote_ip, remote_port
                                     ),
                                 )
-                                .with_evidence("PID procesu", row.owning_pid.to_string())
-                                .with_evidence("Lokalny adres", format!("{}:{}", local_ip, local_port))
-                                .with_evidence("Adres docelowy", format!("{}:{}", remote_ip, remote_port)),
+                                .with_evidence("Process PID", row.owning_pid.to_string())
+                                .with_evidence("Local Address", format!("{}:{}", local_ip, local_port))
+                                .with_evidence("Remote Address", format!("{}:{}", remote_ip, remote_port)),
                             );
                         }
                     }
@@ -409,15 +409,15 @@ pub fn scan_active_connections(report: &mut ScanReport) {
                             FindingCategory::NetworkAndDns,
                             VerdictLevel::Detection,
                             format!(
-                                "Proces wiersza poleceń cmd.exe (PID: {}) posiada aktywne gniazdo sieciowe TCP ({}:{} -> {}:{}). Standardowy cmd.exe nie korzysta z sieci – wskazuje to na wstrzyknięcie kodu (PE Injection / Process Hollowing) lub ukrytego loadera cheata.",
+                                "Command prompt process cmd.exe (PID: {}) has an active TCP network socket ({}:{} -> {}:{}). Standard cmd.exe does not initiate network connections — this indicates code injection (PE Injection / Process Hollowing) or a hidden cheat loader.",
                                 row.owning_pid, local_ip, local_port, remote_ip, remote_port
                             ),
                         )
-                        .with_evidence("Aplikacja", app_evidence)
-                        .with_evidence("PID procesu", row.owning_pid.to_string())
-                        .with_evidence("Lokalny adres", format!("{}:{}", local_ip, local_port))
-                        .with_evidence("Zdalny adres", format!("{}:{}", remote_ip, remote_port))
-                        .with_evidence("Stan gniazda TCP", format!("{}", row.state)),
+                        .with_evidence("Application", app_evidence)
+                        .with_evidence("Process PID", row.owning_pid.to_string())
+                        .with_evidence("Local Address", format!("{}:{}", local_ip, local_port))
+                        .with_evidence("Remote Address", format!("{}:{}", remote_ip, remote_port))
+                        .with_evidence("TCP Socket State", format!("{}", row.state)),
                     );
                 }
 
@@ -437,13 +437,13 @@ pub fn scan_active_connections(report: &mut ScanReport) {
                                 FindingCategory::NetworkAndDns,
                                 VerdictLevel::Warning,
                                 format!(
-                                    "Proces PowerShell (PID: {}) komunikuje się przez sieć z adresem {}:{}. Weryfikacja pod kątem pobierania lub sterowania zewnętrznym narzędziem cheata.",
+                                    "PowerShell process (PID: {}) is communicating over the network with {}:{}. Verify for potential downloading or control of an external cheat tool.",
                                     row.owning_pid, remote_ip, remote_port
                                 ),
                             )
-                            .with_evidence("Aplikacja", app_evidence)
-                            .with_evidence("PID procesu", row.owning_pid.to_string())
-                            .with_evidence("Zdalny adres", format!("{}:{}", remote_ip, remote_port)),
+                            .with_evidence("Application", app_evidence)
+                            .with_evidence("Process PID", row.owning_pid.to_string())
+                            .with_evidence("Remote Address", format!("{}:{}", remote_ip, remote_port)),
                         );
                     }
                 }
@@ -458,12 +458,12 @@ pub fn scan_active_connections(report: &mut ScanReport) {
                                 FindingCategory::NetworkAndDns,
                                 VerdictLevel::Warning,
                                 format!(
-                                    "Wykryto proces (PID: {}) nasłuchujący na podejrzanym porcie sterowania cheatami: {}.",
+                                    "Detected a process (PID: {}) listening on a suspicious cheat control port: {}.",
                                     row.owning_pid, local_port
                                 ),
                             )
-                            .with_evidence("PID procesu", row.owning_pid.to_string())
-                            .with_evidence("Port nasłuchu", local_port.to_string()),
+                            .with_evidence("Process PID", row.owning_pid.to_string())
+                            .with_evidence("Listening Port", local_port.to_string()),
                         );
                     }
                 }
@@ -558,9 +558,9 @@ fn check_cmd_module_injection(
                                 // Stock Windows 11 console/shell extensions and modern Notepad can legitimately load
                                 // system network DLLs; downgrade to Warning for manual screenshare verification.
                                 let note = if from_system_dir {
-                                    "Biblioteka pochodzi z katalogu systemowego (możliwy legalny komponent powłoki/Win11 – wymaga weryfikacji)."
+                                    "The library originates from the Windows system directory (possibly a legitimate shell/Win11 component — requires verification)."
                                 } else {
-                                    "Biblioteka pochodzi SPOZA katalogu systemowego Windows – wysokie podejrzenie DLL hijacking / PE Injection."
+                                    "The library originates OUTSIDE the Windows system directory — high suspicion of DLL hijacking / PE Injection."
                                 };
 
                                 report.add(
@@ -569,14 +569,14 @@ fn check_cmd_module_injection(
                                         FindingCategory::TamperingAndAntiForensics,
                                         VerdictLevel::Warning,
                                         format!(
-                                            "W procesie {} (PID: {}) wykryto załadowany moduł sieciowy {}. {}",
-                                            name, pid, mod_name, note
+                                            "Detected loaded network module {} in process {} (PID: {}). {}",
+                                            mod_name, name, pid, note
                                         ),
                                     )
-                                    .with_evidence("Proces docelowy", name.clone())
+                                    .with_evidence("Target Process", name.clone())
                                     .with_evidence("PID", pid.to_string())
-                                    .with_evidence("Załadowana biblioteka sieciowa", mod_name)
-                                    .with_evidence("Ścieżka modułu", mod_path),
+                                    .with_evidence("Loaded Network DLL", mod_name)
+                                    .with_evidence("Module Path", mod_path),
                                 );
                                 break;
                             }
@@ -613,7 +613,7 @@ pub fn check_hosts_file_integrity(report: &mut ScanReport) {
             crate::scanner::forensics::is_system_time_in_current_session(st),
         )
     } else {
-        ("Nieznany".to_string(), false)
+        ("Unknown".to_string(), false)
     };
 
     let content = match std::fs::read_to_string(&hosts_path) {
@@ -712,12 +712,12 @@ fn scan_hosts_text_with_path(
                     let (verdict, scope_desc) = if in_current_session {
                         (
                             VerdictLevel::Detection,
-                            "Plik hosts zmodyfikowany w BIEŻĄCEJ sesji systemu (po uruchomieniu PC)",
+                            "Hosts file modified during the CURRENT system session (after PC boot)",
                         )
                     } else {
                         (
                             VerdictLevel::Detection,
-                            "Trwała modyfikacja pliku hosts",
+                            "Persistent hosts file modification",
                         )
                     };
 
@@ -733,15 +733,15 @@ fn scan_hosts_text_with_path(
                             FindingCategory::NetworkAndDns,
                             verdict,
                             format!(
-                                "W pliku hosts wykryto zablokowanie lub przekierowanie domeny antycheata / autoryzacji Minecraft: {} -> {}. Celem może być ukrycie cheatów lub ominięcie weryfikacji konta.",
+                                "Detected blocking or redirection of an anti-cheat or Minecraft authentication domain in the hosts file: {} -> {}. This may be used to hide cheats or bypass account verification.",
                                 domain_lower, ip
                             ),
                         )
-                        .with_evidence("Przekierowana domena", domain_lower.clone())
-                        .with_evidence("Adres IP docelowy", ip.to_string())
-                        .with_evidence("Ścieżka pliku hosts", hosts_path_str.to_string())
-                        .with_evidence("Czas modyfikacji pliku", mod_time_str.to_string())
-                        .with_evidence("Stan sesji", scope_desc.to_string()),
+                        .with_evidence("Redirected Domain", domain_lower.clone())
+                        .with_evidence("Target IP Address", ip.to_string())
+                        .with_evidence("Hosts File Path", hosts_path_str.to_string())
+                        .with_evidence("File Modified Time", mod_time_str.to_string())
+                        .with_evidence("Session State", scope_desc.to_string()),
                     );
                     break;
                 }
@@ -756,14 +756,14 @@ fn scan_hosts_text_with_path(
                             FindingCategory::NetworkAndDns,
                             VerdictLevel::Detection,
                             format!(
-                                "W pliku hosts wykryto przekierowanie domeny autoryzacji cheata {} na {} (lokalny emulator licencji / crack cheata).",
+                                "Detected redirection of cheat authentication domain {} to {} in the hosts file (local license emulator / cracked cheat).",
                                 domain_lower, ip
                             ),
                         )
-                        .with_evidence("Domena cheata", domain_lower.clone())
-                        .with_evidence("Adres IP docelowy", ip.to_string())
-                        .with_evidence("Ścieżka pliku hosts", hosts_path_str.to_string())
-                        .with_evidence("Czas modyfikacji pliku", mod_time_str.to_string()),
+                        .with_evidence("Cheat Domain", domain_lower.clone())
+                        .with_evidence("Target IP Address", ip.to_string())
+                        .with_evidence("Hosts File Path", hosts_path_str.to_string())
+                        .with_evidence("File Modified Time", mod_time_str.to_string()),
                     );
                     break;
                 }
@@ -778,12 +778,12 @@ fn scan_hosts_text_with_path(
                 FindingCategory::NetworkAndDns,
                 VerdictLevel::Information,
                 format!(
-                    "Plik hosts zawiera {} niestandardowych reguł mapowania domen IP. Ostatnia modyfikacja: {}.",
+                    "The hosts file contains {} custom domain-to-IP mapping entries. Last modified: {}.",
                     custom_entries_count, mod_time_str
                 ),
             )
-            .with_evidence("Liczba niestandardowych wpisów", custom_entries_count.to_string())
-            .with_evidence("Czas modyfikacji pliku", mod_time_str.to_string()),
+            .with_evidence("Custom Entry Count", custom_entries_count.to_string())
+            .with_evidence("File Modified Time", mod_time_str.to_string()),
         );
     }
 }

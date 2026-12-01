@@ -70,30 +70,30 @@ fn check_system_boot_and_uptime(report: &mut ScanReport) {
     if info.is_recent_reboot {
         report.add(
             ScanFinding::new(
-                "Niedawny restart systemu Windows",
+                "Recent Windows System Reboot",
                 FindingCategory::TamperingAndAntiForensics,
                 VerdictLevel::Warning,
                 format!(
-                    "Komputer został zrestartowany/uruchomiony zaledwie {} temu (start: {}). Często restart wykonuje się tuż przed sprawdzeniem (screenshare), aby oczyścić pamięć RAM i usunąć procesy injectora.",
+                    "The system was rebooted/started only {} ago (boot time: {}). Rebooting right before a screenshare is commonly used to clear RAM and remove injector processes.",
                     info.uptime_formatted, boot_str
                 ),
             )
-            .with_evidence("Czas włączenia (Boot Time)", boot_str)
-            .with_evidence("Czas działania (Uptime)", info.uptime_formatted),
+            .with_evidence("Boot Time", boot_str)
+            .with_evidence("System Uptime", info.uptime_formatted),
         );
     } else {
         report.add(
             ScanFinding::new(
-                "Czas uruchomienia systemu Windows",
+                "Windows System Boot Time",
                 FindingCategory::WindowsForensics,
                 VerdictLevel::Information,
                 format!(
-                    "System Windows został uruchomiony: {} (działa nieprzerwanie od: {}).",
+                    "Windows started at {} (continuous uptime: {}).",
                     boot_str, info.uptime_formatted
                 ),
             )
-            .with_evidence("Czas włączenia (Boot Time)", boot_str)
-            .with_evidence("Czas działania (Uptime)", info.uptime_formatted),
+            .with_evidence("Boot Time", boot_str)
+            .with_evidence("System Uptime", info.uptime_formatted),
         );
     }
 }
@@ -461,7 +461,7 @@ fn check_event_log_clearing(report: &mut ScanReport) {
                 let mut is_older_than_30_days = false;
                 let mut time_display = time_opt
                     .clone()
-                    .unwrap_or_else(|| "Zarejestrowano w dzienniku zdarzeń".to_string());
+                    .unwrap_or_else(|| "Recorded in Event Log".to_string());
 
                 if let Some(ref t_str) = time_opt {
                     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t_str) {
@@ -483,14 +483,14 @@ fn check_event_log_clearing(report: &mut ScanReport) {
                             FindingCategory::TamperingAndAntiForensics,
                             VerdictLevel::Detection,
                             format!(
-                                "Wykryto niedawne wyczyszczenie dziennika zdarzeń '{}' ({}) w bieżącej sesji lub w ciągu ostatnich 24h. Jest to krytyczny wskaźnik użycia narzędzia typu cleaner lub polecenia wevtutil cl.",
+                                "Recent clearing of the '{}' event log ({}) was detected in the current session or within the last 24 hours. This is a critical indicator of a cleaner tool or the 'wevtutil cl' command.",
                                 channel, desc
                             ),
                         )
-                        .with_evidence("Dziennik zdarzeń", channel.to_string())
-                        .with_evidence("Identyfikator zdarzenia", format!("{} ({})", event_id, desc))
-                        .with_evidence("Czas zdarzenia (SystemTime)", time_display)
-                        .with_evidence("Okno czasowe", "Bieżąca sesja / ostatnie 24h".to_string()),
+                        .with_evidence("Event Log", channel.to_string())
+                        .with_evidence("Event ID", format!("{} ({})", event_id, desc))
+                        .with_evidence("Event Time (SystemTime)", time_display)
+                        .with_evidence("Time Window", "Current session / last 24h".to_string()),
                     );
                     reported_channel = true;
                     break;
@@ -502,14 +502,14 @@ fn check_event_log_clearing(report: &mut ScanReport) {
                             FindingCategory::WindowsForensics,
                             VerdictLevel::Information,
                             format!(
-                                "Dziennik zdarzeń '{}' zawiera historyczny wpis o wyczyszczeniu ({}) spoza bieżącej sesji (o: {}).",
+                                "The '{}' event log contains a historical log-clear record ({}) from outside the current session (at: {}).",
                                 channel, desc, time_display
                             ),
                         )
-                        .with_evidence("Dziennik zdarzeń", channel.to_string())
-                        .with_evidence("Identyfikator zdarzenia", format!("{} ({})", event_id, desc))
-                        .with_evidence("Czas zdarzenia (SystemTime)", time_display)
-                        .with_evidence("Okno czasowe", "Historyczne (spoza bieżącej sesji)".to_string()),
+                        .with_evidence("Event Log", channel.to_string())
+                        .with_evidence("Event ID", format!("{} ({})", event_id, desc))
+                        .with_evidence("Event Time (SystemTime)", time_display)
+                        .with_evidence("Time Window", "Historical (outside current session)".to_string()),
                     );
                     reported_channel = true;
                     break;
@@ -577,7 +577,7 @@ pub fn check_event_id_7045_drivers(report: &mut ScanReport) {
             let mut is_current_session = false;
             let mut time_display = time_created_str
                 .clone()
-                .unwrap_or_else(|| "Nieznany".to_string());
+                .unwrap_or_else(|| "Unknown".to_string());
 
             if let Some(ref t_str) = time_created_str {
                 if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t_str) {
@@ -619,7 +619,7 @@ pub fn check_event_id_7045_drivers(report: &mut ScanReport) {
                         "Vulnerable Kernel Driver Service Installed (Event ID 7045): {}",
                         vuln.driver_name
                     );
-                    let session_desc = "w BIEŻĄCEJ SESJI gry (Active Gaming Session)";
+                    let session_desc = "during the CURRENT active session";
 
                     report.add(
                         ScanFinding::new(
@@ -627,16 +627,16 @@ pub fn check_event_id_7045_drivers(report: &mut ScanReport) {
                             FindingCategory::TamperingAndAntiForensics,
                             vuln.verdict,
                             format!(
-                                "Wykryto rejestrację podatnego sterownika jądra (BYOVD) w Dzienniku Zdarzeń System {} (o: {}): {}. Sterownik ten mógł zostać wyładowany przed sprawdzeniem screenshare (sc stop / sc delete), jednak rejestr zdarzeń zachował trwały dowód jego instalacji. {}",
+                                "Detected registration of a vulnerable kernel driver (BYOVD) in the System Event Log {} (at: {}): {}. Although the driver may have been unloaded before the screenshare (sc stop / sc delete), the event log retained a persistent record of its installation. {}",
                                 session_desc, time_display, vuln.driver_name, vuln.threat_description
                             ),
                         )
-                        .with_evidence("Nazwa usługi (ServiceName)", service_name)
-                        .with_evidence("Ścieżka pliku sterownika (ImagePath)", clean_path)
-                        .with_evidence("Czas instalacji (TimeCreated)", time_display)
-                        .with_evidence("Status sesji", "BIEŻĄCA SESJA SYSTEMU (Active Session)".to_string())
-                        .with_evidence("Wektor ataku / Podatność", vuln.cve_or_vector.to_string())
-                        .with_evidence("Opis podatności", vuln.threat_description.to_string()),
+                        .with_evidence("Service Name", service_name)
+                        .with_evidence("Driver Image Path", clean_path)
+                        .with_evidence("Install Time (TimeCreated)", time_display)
+                        .with_evidence("Session Status", "Active System Session".to_string())
+                        .with_evidence("Attack Vector / CVE", vuln.cve_or_vector.to_string())
+                        .with_evidence("Vulnerability Description", vuln.threat_description.to_string()),
                     );
                 }
             } else if lower_type.contains("driver") || lower_path.ends_with(".sys") {
@@ -651,15 +651,15 @@ pub fn check_event_id_7045_drivers(report: &mut ScanReport) {
                             FindingCategory::TamperingAndAntiForensics,
                             VerdictLevel::Detection,
                             format!(
-                                "Wykryto rejestrację sterownika jądra bezpośrednio z katalogu tymczasowego/użytkownika w bieżącej sesji gry ({}). Jest to krytyczna sygnatura użycia kdmapper / Ring0 manual mappera zacierającego ślady.",
+                                "Detected kernel driver service registration directly from a temporary/user directory during the current session ({}). This is a high-confidence indicator of kdmapper or a Ring0 manual mapper attempting to evade detection.",
                                 clean_path
                             ),
                         )
-                        .with_evidence("Nazwa usługi (ServiceName)", service_name)
-                        .with_evidence("Ścieżka sterownika (ImagePath)", clean_path)
-                        .with_evidence("Typ usługi", service_type)
-                        .with_evidence("Czas instalacji (TimeCreated)", time_display)
-                        .with_evidence("Klasyfikacja", "BYOVD / Kdmapper Staging in User Directory".to_string()),
+                        .with_evidence("Service Name", service_name)
+                        .with_evidence("Driver Image Path", clean_path)
+                        .with_evidence("Service Type", service_type)
+                        .with_evidence("Install Time (TimeCreated)", time_display)
+                        .with_evidence("Classification", "BYOVD / Kdmapper Staging in User Directory".to_string()),
                     );
                 } else if is_in_appdata && reported_services.insert(format!("appdata_driver_{}", lower_svc)) {
                     report.add(
@@ -668,13 +668,13 @@ pub fn check_event_id_7045_drivers(report: &mut ScanReport) {
                             FindingCategory::TamperingAndAntiForensics,
                             VerdictLevel::Warning,
                             format!(
-                                "Wykryto instalację sterownika jądra z katalogu AppData w bieżącej sesji: {}.",
+                                "Detected kernel driver installation from an AppData directory during the current session: {}.",
                                 clean_path
                             ),
                         )
-                        .with_evidence("Nazwa usługi", service_name)
-                        .with_evidence("Ścieżka", clean_path)
-                        .with_evidence("Czas instalacji", time_display),
+                        .with_evidence("Service Name", service_name)
+                        .with_evidence("Driver Path", clean_path)
+                        .with_evidence("Install Time", time_display),
                     );
                 }
             }
@@ -748,11 +748,11 @@ fn check_system_time_manipulation(report: &mut ScanReport) {
                     let mins = (diff % 3600) / 60;
                     let secs = diff % 60;
                     let diff_fmt = if days > 0 {
-                        format!("{}d {}h {}m ({} s wstecz)", days, hours, mins, diff)
+                        format!("{}d {}h {}m ({}s backwards)", days, hours, mins, diff)
                     } else if hours > 0 {
-                        format!("{}h {}m {}s ({} s wstecz)", hours, mins, secs, diff)
+                        format!("{}h {}m {}s ({}s backwards)", hours, mins, secs, diff)
                     } else {
-                        format!("{}m {}s ({} s wstecz)", mins, secs, diff)
+                        format!("{}m {}s ({}s backwards)", mins, secs, diff)
                     };
 
                     if in_session || in_24h {
@@ -762,14 +762,14 @@ fn check_system_time_manipulation(report: &mut ScanReport) {
                                 FindingCategory::TamperingAndAntiForensics,
                                 VerdictLevel::Detection,
                                 format!(
-                                    "Wykryto celowe cofnięcie zegara systemowego Windows o {} (bieżąca sesja / ostatnie 24h). Technika ta służy do zafałszowania znaczników czasu w Prefetch, USN Journal i BAM przed sprawdzeniem screenshare.",
+                                    "Detected deliberate Windows system clock rollback by {} (current session / last 24h). This technique is used to forge timestamps in Prefetch, USN Journal, and BAM prior to a screenshare.",
                                     diff_fmt
                                 ),
                             )
-                            .with_evidence("Nowy czas (NewTime)", new_str.clone())
-                            .with_evidence("Poprzedni czas (OldTime)", old_str.clone())
-                            .with_evidence("Wartość cofnięcia zegara", diff_fmt)
-                            .with_evidence("Źródło zdarzenia", "System (Microsoft-Windows-Kernel-General)".to_string()),
+                            .with_evidence("New Time (NewTime)", new_str.clone())
+                            .with_evidence("Previous Time (OldTime)", old_str.clone())
+                            .with_evidence("Clock Rollback Offset", diff_fmt)
+                            .with_evidence("Event Source", "System (Microsoft-Windows-Kernel-General)".to_string()),
                         );
                     } else {
                         report.add(
@@ -778,14 +778,14 @@ fn check_system_time_manipulation(report: &mut ScanReport) {
                                 FindingCategory::WindowsForensics,
                                 VerdictLevel::Information,
                                 format!(
-                                    "Zarejestrowano historyczne cofnięcie zegara systemowego o {} spoza bieżącej sesji (możliwa zmiana strefy czasowej, dual-boot lub korekta BIOS).",
+                                    "Recorded a historical system clock rollback of {} from outside the current session (possibly due to a time zone change, dual-boot, or BIOS clock adjustment).",
                                     diff_fmt
                                 ),
                             )
-                            .with_evidence("Nowy czas (NewTime)", new_str.clone())
-                            .with_evidence("Poprzedni czas (OldTime)", old_str.clone())
-                            .with_evidence("Wartość zmiany zegara", diff_fmt)
-                            .with_evidence("Źródło zdarzenia", "System (Microsoft-Windows-Kernel-General)".to_string()),
+                            .with_evidence("New Time (NewTime)", new_str.clone())
+                            .with_evidence("Previous Time (OldTime)", old_str.clone())
+                            .with_evidence("Clock Change Offset", diff_fmt)
+                            .with_evidence("Event Source", "System (Microsoft-Windows-Kernel-General)".to_string()),
                         );
                     }
                     stop_scan = true;
@@ -824,158 +824,158 @@ pub const KNOWN_VULNERABLE_DRIVERS: &[VulnerableDriverInfo] = &[
     // --- HIGH-CONFIDENCE CHEAT / BYOVD EXPLOIT DRIVERS (Detection) ---
     VulnerableDriverInfo {
         driver_name: "mhyprot2.sys",
-        threat_description: "Podatny sterownik Genshin Impact nadużywany do omijania DSE, manipulacji pamięcią procesów gry i blokowania callbacków bezpieczeństwa",
+        threat_description: "Vulnerable Genshin Impact driver abused to bypass DSE, manipulate game process memory, and disable security callbacks.",
         cve_or_vector: "CVE-2020-28432 (Arbitrary Kernel RW)",
         verdict: VerdictLevel::Detection,
     },
     VulnerableDriverInfo {
         driver_name: "mhyprot3.sys",
-        threat_description: "Podatny sterownik jądra z rodziny mhyprot nadużywany w exploitach i loaderach cheatów",
+        threat_description: "Vulnerable kernel driver from the mhyprot family abused in exploits and cheat loaders.",
         cve_or_vector: "Kernel Ring0 Arbitrary RW",
         verdict: VerdictLevel::Detection,
     },
     VulnerableDriverInfo {
         driver_name: "kprocesshacker.sys",
-        threat_description: "Sterownik jądra Process Hacker / System Informer - nadużywany przez cheaty do otwierania uchwytów PROCESS_ALL_ACCESS i usuwania hooków",
+        threat_description: "Process Hacker / System Informer kernel driver abused by cheats to obtain PROCESS_ALL_ACCESS handles and strip hooks.",
         cve_or_vector: "Kernel Process Handle Duplication & RW",
         verdict: VerdictLevel::Detection,
     },
     VulnerableDriverInfo {
         driver_name: "kprocesshacker-2.sys",
-        threat_description: "Sterownik jądra Process Hacker v2 - nadużywany do manipulacji procesami gier w ring0",
+        threat_description: "Process Hacker v2 kernel driver abused to manipulate game processes from Ring0.",
         cve_or_vector: "Kernel Process Handle Duplication & RW",
         verdict: VerdictLevel::Detection,
     },
     VulnerableDriverInfo {
         driver_name: "iqvw64e.sys",
-        threat_description: "Sterownik diagnostyczny Intel Network Adapter, kluczowy sterownik kdmapper używany do manual mapingu niepodpisanych modułów w jądrze Windows",
+        threat_description: "Intel Network Adapter diagnostic driver commonly exploited by kdmapper to manually map unsigned modules into the Windows kernel.",
         cve_or_vector: "kdmapper / Ring0 Memory Mapper",
         verdict: VerdictLevel::Detection,
     },
     VulnerableDriverInfo {
         driver_name: "capcom.sys",
-        threat_description: "Podatny sterownik Capcom wyłączający SMEP i umożliwiający wykonanie kodu usermode w ring0",
+        threat_description: "Vulnerable Capcom driver that disables SMEP and allows executing user-mode code in Ring0.",
         cve_or_vector: "Capcom SMEP Disable Exploit",
         verdict: VerdictLevel::Detection,
     },
     VulnerableDriverInfo {
         driver_name: "enctool.sys",
-        threat_description: "Podatny sterownik Enctool pozwalający na nieautoryzowaną modyfikację pamięci fizycznej",
+        threat_description: "Vulnerable Enctool driver allowing unauthorized physical memory modification.",
         cve_or_vector: "Physical Memory RW",
         verdict: VerdictLevel::Detection,
     },
     VulnerableDriverInfo {
         driver_name: "blackbone.sys",
-        threat_description: "Sterownik jądra BlackBone służący do wstrzykiwania kodu i manual mapingu do procesów",
+        threat_description: "BlackBone kernel driver used for code injection and manual mapping into target processes.",
         cve_or_vector: "BlackBone Kernel Injection Engine",
         verdict: VerdictLevel::Detection,
     },
     VulnerableDriverInfo {
         driver_name: "atsiv.sys",
-        threat_description: "Narzędzie ładowania niepodpisanych sterowników jądra (Atsiv signed loader)",
+        threat_description: "Signed Atsiv utility driver used to load unsigned kernel drivers into Ring0.",
         cve_or_vector: "Unsigned Driver Ring0 Loader",
         verdict: VerdictLevel::Detection,
     },
     // --- COMMON LEGITIMATE HARDWARE / GAMING / RGB DRIVERS WITH KNOWN BYOVD SURFACE (Warning / Information) ---
     VulnerableDriverInfo {
         driver_name: "gdrv.sys",
-        threat_description: "Sterownik Gigabyte (App Center / RGB Fusion) z podatnością CVE-2018-19320. Występuje legalnie na płytach Gigabyte, ale bywa też nadużywany przez mappery BYOVD – wymaga weryfikacji pochodzenia.",
+        threat_description: "Gigabyte driver (App Center / RGB Fusion) with CVE-2018-19320. Legitimately present on Gigabyte motherboards, but also abused by BYOVD mappers — verify origin.",
         cve_or_vector: "CVE-2018-19320 (Gigabyte / Potential BYOVD)",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "rtcore64.sys",
-        threat_description: "Sterownik MSI Afterburner (CVE-2019-16098). Standardowo instalowany przez MSI Afterburner / RivaTuner, jednak bywa nadużywany w technikach BYOVD.",
+        threat_description: "MSI Afterburner driver (CVE-2019-16098). Installed legitimately by MSI Afterburner / RivaTuner, but also abused in BYOVD techniques.",
         cve_or_vector: "CVE-2019-16098 (MSI Afterburner / Potential BYOVD)",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "rtcore32.sys",
-        threat_description: "Sterownik MSI Afterburner 32-bit (CVE-2019-16098). Standardowo część MSI Afterburner, lecz ma powierzchnię ataku BYOVD.",
+        threat_description: "32-bit MSI Afterburner driver (CVE-2019-16098). Installed legitimately with MSI Afterburner, but carries a known BYOVD attack surface.",
         cve_or_vector: "CVE-2019-16098 (MSI Afterburner / Potential BYOVD)",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "dbutil_2_3.sys",
-        threat_description: "Sterownik Dell BIOS Utility (CVE-2021-21551). Często preinstalowany na laptopach i PC marki Dell, ale również wykorzystywany w atakach BYOVD.",
+        threat_description: "Dell BIOS Utility driver (CVE-2021-21551). Commonly preinstalled on Dell systems, but also exploited in BYOVD attacks.",
         cve_or_vector: "CVE-2021-21551 (Dell BIOS Utility / Potential BYOVD)",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "dbutil.sys",
-        threat_description: "Sterownik Dell BIOS Update. Występuje legalnie w oprogramowaniu Dell, jednak wymaga weryfikacji przy podejrzeniu BYOVD.",
+        threat_description: "Dell BIOS Update driver. Legitimately present in Dell software, but requires verification if BYOVD abuse is suspected.",
         cve_or_vector: "Dell BIOS Update / Potential BYOVD",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "echo.sys",
-        threat_description: "Sterownik jądra narzędzia Echo / screenshare / cheat loader",
+        threat_description: "Kernel driver associated with Echo / screenshare tools or cheat loaders.",
         cve_or_vector: "Kernel Driver Trace",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "echodriver.sys",
-        threat_description: "Sterownik jądra powiązany z narzędziami screenshare / echo tool",
+        threat_description: "Kernel driver associated with screenshare / Echo tooling.",
         cve_or_vector: "Kernel Driver Trace",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "asiodrv.sys",
-        threat_description: "Sterownik ASUS (Armoury Crate / AI Suite, CVE-2018-18537). Występuje legalnie na sprzęcie ASUS, ale ma znaną podatność BYOVD.",
+        threat_description: "ASUS driver (Armoury Crate / AI Suite, CVE-2018-18537). Legitimately present on ASUS hardware, but carries a known BYOVD vulnerability.",
         cve_or_vector: "CVE-2018-18537 (ASUS Utility / Potential BYOVD)",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "asusio.sys",
-        threat_description: "Sterownik ASUS IO (Armoury Crate / AI Suite). Występuje legalnie w oprogramowaniu ASUS, lecz wymaga weryfikacji pod kątem BYOVD.",
+        threat_description: "ASUS IO driver (Armoury Crate / AI Suite). Legitimately included in ASUS utilities, but requires verification for BYOVD abuse.",
         cve_or_vector: "ASUS IO Utility / Potential BYOVD",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "winring0.sys",
-        threat_description: "Sterownik WinRing0 (OpenRGB / FanControl / narzędzia monitorujące sprzęt). Często używany przez legalne aplikacje RGB/OC, jednak udostępnia dostęp I/O/MSR.",
+        threat_description: "WinRing0 driver (OpenRGB / FanControl / hardware monitoring tools). Widely used by legitimate RGB/OC utilities, but exposes raw I/O and MSR access.",
         cve_or_vector: "WinRing0 (OpenRGB / FanControl / Potential BYOVD)",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "winring0x64.sys",
-        threat_description: "Sterownik WinRing0 x64 (OpenRGB / FanControl / monitoring sprzętu). Powszechny w legalnym oprogramowaniu gamingowym/RGB, lecz posiada powierzchnię ataku BYOVD.",
+        threat_description: "WinRing0 x64 driver (OpenRGB / FanControl / hardware monitoring). Common in legitimate gaming/RGB software, but presents a BYOVD attack surface.",
         cve_or_vector: "WinRing0 x64 (OpenRGB / FanControl / Potential BYOVD)",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "speedfan.sys",
-        threat_description: "Sterownik SpeedFan (CVE-2007-5633). Narzędzie do sterowania wentylatorami o znanej podatności dostępu do pamięci fizycznej.",
+        threat_description: "SpeedFan driver (CVE-2007-5633). Fan control utility with a known arbitrary physical memory access vulnerability.",
         cve_or_vector: "CVE-2007-5633 (SpeedFan / Potential BYOVD)",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "ene.sys",
-        threat_description: "Sterownik ENE Technology (kontrolery podświetlenia RGB na płytach głównych / RAM). Powszechny w oprogramowaniu RGB (OpenRGB/ASUS/Gigabyte), ale znany z podatności BYOVD.",
+        threat_description: "ENE Technology driver (motherboard / RAM RGB lighting controller). Common in RGB software (OpenRGB / ASUS / Gigabyte), but known for BYOVD vulnerabilities.",
         cve_or_vector: "ENE RGB Controller / Potential BYOVD",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "eneio.sys",
-        threat_description: "Sterownik ENE IO (sterowanie podświetleniem RGB). Legalnie obecny w pakietach RGB, wymaga weryfikacji jeśli załadowany z niestandardowej lokalizacji.",
+        threat_description: "ENE IO driver (RGB lighting control). Legitimately included in RGB suites; verify origin if loaded from a non-standard location.",
         cve_or_vector: "ENE IO RGB Controller / Potential BYOVD",
         verdict: VerdictLevel::Warning,
     },
     VulnerableDriverInfo {
         driver_name: "atillk64.sys",
-        threat_description: "Sterownik diagnostyczny AMD/ATI (legalny komponent pakietów AMD/monitoring, znany z powierzchni BYOVD).",
+        threat_description: "AMD/ATI diagnostic driver (legitimate component of AMD/monitoring suites, known for BYOVD surface).",
         cve_or_vector: "AMD Diagnostic Driver / Potential BYOVD",
         verdict: VerdictLevel::Information,
     },
     VulnerableDriverInfo {
         driver_name: "amdryzenmasterdriver.sys",
-        threat_description: "Sterownik AMD Ryzen Master (legalne oprogramowanie AMD OC/monitoring, posiada uprzywilejowane IOCTL).",
+        threat_description: "AMD Ryzen Master driver (legitimate AMD overclocking/monitoring software exposing privileged IOCTLs).",
         cve_or_vector: "AMD Ryzen Master Driver",
         verdict: VerdictLevel::Information,
     },
     VulnerableDriverInfo {
         driver_name: "inpoutx64.sys",
-        threat_description: "Sterownik InpOutx64 (OpenRGB / sterowanie portami sprzętowymi). Powszechny w narzędziach RGB i monitoringu, posiada bezpośredni dostęp I/O.",
+        threat_description: "InpOutx64 driver (OpenRGB / hardware port control). Common in RGB and monitoring tools, provides direct hardware I/O access.",
         cve_or_vector: "InpOutx64 Hardware I/O Driver",
         verdict: VerdictLevel::Warning,
     },
@@ -1076,16 +1076,16 @@ pub fn check_loaded_kernel_drivers(report: &mut ScanReport) {
                                     FindingCategory::TamperingAndAntiForensics,
                                     info.verdict,
                                     format!(
-                                        "Wykryto załadowany podatny lub podejrzany sterownik jądra Windows (BYOVD): {}. {}",
+                                        "Detected a loaded vulnerable or suspicious Windows kernel driver (BYOVD): {}. {}",
                                         info.driver_name, info.threat_description
                                     ),
                                 )
-                                .with_evidence("Nazwa sterownika", info.driver_name.to_string())
-                                .with_evidence("Wektor zagrożenia", info.cve_or_vector.to_string())
-                                .with_evidence("Adres bazowy w ring0", format!("0x{:X}", driver_base as usize));
+                                .with_evidence("Driver Name", info.driver_name.to_string())
+                                .with_evidence("Threat Vector", info.cve_or_vector.to_string())
+                                .with_evidence("Ring0 Base Address", format!("0x{:X}", driver_base as usize));
 
                                 if !full_path.is_empty() {
-                                    finding = finding.with_evidence("Ścieżka systemowa", full_path);
+                                    finding = finding.with_evidence("System Path", full_path);
                                 }
 
                                 report.add(finding);
@@ -1148,10 +1148,10 @@ pub fn check_system_code_integrity(report: &mut ScanReport) {
                             "Windows Kernel Test-Signing Mode Active (TESTSIGNING ON)",
                             FindingCategory::TamperingAndAntiForensics,
                             VerdictLevel::Detection,
-                            "System Windows działa w trybie Test-Signing (podpisywanie testowe sterowników). Umożliwia to załadowanie dowolnego niepodpisanego sterownika cheatów do pamięci jądra.",
+                            "Windows is running in Test-Signing mode, which allows loading arbitrary unsigned cheat drivers into kernel memory.",
                         )
                         .with_evidence("CodeIntegrity Options", format!("0x{:08X}", sci.code_integrity_options))
-                        .with_evidence("Stan integralności", "Driver Signature Enforcement jest wyłączone lub w trybie testowym".to_string()),
+                        .with_evidence("Code Integrity Status", "Driver Signature Enforcement is disabled or in test-signing mode".to_string()),
                     );
                 }
 
@@ -1162,7 +1162,7 @@ pub fn check_system_code_integrity(report: &mut ScanReport) {
                             "Windows Kernel Debugging Enabled",
                             FindingCategory::TamperingAndAntiForensics,
                             VerdictLevel::Warning,
-                            "W systemie Windows aktywny jest tryb debugowania jądra (Kernel Debugging). Tryb ten może być używany do manipulacji pamięcią jądra i omijania osłon antycheatowych.",
+                            "Windows Kernel Debugging mode is enabled. This mode can be used to manipulate kernel memory and bypass anti-cheat protections.",
                         )
                         .with_evidence("CodeIntegrity Options", format!("0x{:08X}", sci.code_integrity_options)),
                     );
@@ -1257,7 +1257,7 @@ fn check_custom_root_ca_certificates(report: &mut ScanReport) {
                     FindingCategory::TamperingAndAntiForensics,
                     VerdictLevel::Warning,
                     format!(
-                        "Wykryto {} niestandardowy(ch) certyfikat(ów) Root CA zainstalowanych w bieżącej sesji w magazynie użytkownika (HKCU\\...\\Root). Instalacja własnego Root CA pozwala na podpisywanie nieautoryzowanych plików DLL/EXE własnym certyfikatem (spoofing Authenticode).",
+                        "Detected {} custom Root CA certificate(s) installed during the current session in the user store (HKCU\\...\\Root). Installing a custom Root CA enables self-signing unauthorized DLL/EXE files to spoof Authenticode verification.",
                         recent_thumbprints.len()
                     ),
                 )
@@ -1328,13 +1328,13 @@ fn check_explorer_process_restart(report: &mut ScanReport) {
                                     // Skip tampering warning on Fast Startup systems
                                 } else if system_uptime_secs > 180 && explorer_unix_secs > boot_unix_secs + 90 {
                                     let restart_time_str = crate::scanner::forensics::format_filetime(ft)
-                                        .unwrap_or_else(|| "Nieznany".to_string());
+                                        .unwrap_or_else(|| "Unknown".to_string());
                                     let time_since_restart_fmt = if explorer_uptime_secs < 60 {
-                                        format!("{} sekund temu", explorer_uptime_secs)
+                                        format!("{} seconds ago", explorer_uptime_secs)
                                     } else if explorer_uptime_secs < 3600 {
-                                        format!("{} minut temu", explorer_uptime_secs / 60)
+                                        format!("{} minutes ago", explorer_uptime_secs / 60)
                                     } else {
-                                        format!("{}h {}m temu", explorer_uptime_secs / 3600, (explorer_uptime_secs % 3600) / 60)
+                                        format!("{}h {}m ago", explorer_uptime_secs / 3600, (explorer_uptime_secs % 3600) / 60)
                                     };
 
                                     report.add(
@@ -1343,18 +1343,18 @@ fn check_explorer_process_restart(report: &mut ScanReport) {
                                             FindingCategory::TamperingAndAntiForensics,
                                             VerdictLevel::Warning,
                                             format!(
-                                                "Proces Windows Explorer (explorer.exe, PID: {}) został uruchomiony {} (o: {}), podczas gdy system Windows działa od {}. Może to wynikać z opóźnionego logowania, awarii powłoki/sterownika GPU lub funkcji 'Clear explorer' – wymaga ręcznej weryfikacji.",
+                                                "Windows Explorer (explorer.exe, PID: {}) started {} (at: {}), whereas Windows has been running for {}. This may be caused by a delayed login, shell/GPU driver crash, or a 'Clear explorer' action — manual verification recommended.",
                                                 entry.th32ProcessID,
                                                 time_since_restart_fmt,
                                                 restart_time_str,
                                                 get_system_boot_info().uptime_formatted
                                             ),
                                         )
-                                        .with_evidence("PID explorer.exe", entry.th32ProcessID.to_string())
-                                        .with_evidence("Czas startu explorer.exe", restart_time_str)
-                                        .with_evidence("Czas działania explorer.exe", format!("{} s ({})", explorer_uptime_secs, time_since_restart_fmt))
-                                        .with_evidence("Czas działania systemu (Uptime)", get_system_boot_info().uptime_formatted)
-                                        .with_evidence("Uwaga", "Może być spowodowane opóźnionym logowaniem, resetem GPU lub restartem Explorer".to_string()),
+                                        .with_evidence("explorer.exe PID", entry.th32ProcessID.to_string())
+                                        .with_evidence("explorer.exe Start Time", restart_time_str)
+                                        .with_evidence("explorer.exe Uptime", format!("{}s ({})", explorer_uptime_secs, time_since_restart_fmt))
+                                        .with_evidence("System Uptime", get_system_boot_info().uptime_formatted)
+                                        .with_evidence("Note", "May be caused by delayed login, GPU driver reset, or manual Explorer restart".to_string()),
                                     );
                                 }
                             }
@@ -1489,9 +1489,9 @@ fn check_explorer_mru_and_recent_clearing(report: &mut ScanReport) {
                 "Windows Recent Documents Tracking Disabled (Privacy Settings / Policies)",
                 FindingCategory::WindowsForensics,
                 VerdictLevel::Information,
-                "Śledzenie ostatnio otwieranych dokumentów w Windows jest wyłączone w ustawieniach prywatności lub polisach systemowych (Start_TrackDocs = 0, NoRecentDocsHistory lub ClearRecentDocsOnExit). Klucz RecentDocs i katalog Recent celowo nie gromadzą wpisów.",
+                "Windows recently opened documents tracking is disabled via privacy settings or system policies (Start_TrackDocs = 0, NoRecentDocsHistory, or ClearRecentDocsOnExit). The RecentDocs registry key and Recent folder intentionally do not record entries.",
             )
-            .with_evidence("Status konfiguracji", "Wyłączone przez ustawienia prywatności użytkownika".to_string()),
+            .with_evidence("Configuration Status", "Disabled by user privacy settings".to_string()),
         );
     } else {
         let recent_docs_w: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RecentDocs\0"
@@ -1530,7 +1530,7 @@ fn check_explorer_mru_and_recent_clearing(report: &mut ScanReport) {
                     let ft = ((last_write.dwHighDateTime as u64) << 32) | (last_write.dwLowDateTime as u64);
                     let was_written_current_session = crate::scanner::forensics::was_executed_in_current_session(ft);
                     let write_unix_secs = crate::scanner::forensics::filetime_to_unix_secs(ft).unwrap_or(0);
-                    let last_write_str = crate::scanner::forensics::format_filetime(ft).unwrap_or_else(|| "Nieznany".to_string());
+                    let last_write_str = crate::scanner::forensics::format_filetime(ft).unwrap_or_else(|| "Unknown".to_string());
 
                     // Ignore Windows login startup window (first 3 minutes from boot) and uptime under 10 minutes
                     let is_mid_session_wipe = boot_info.uptime_secs > 600
@@ -1544,15 +1544,15 @@ fn check_explorer_mru_and_recent_clearing(report: &mut ScanReport) {
                                 FindingCategory::TamperingAndAntiForensics,
                                 VerdictLevel::Warning,
                                 format!(
-                                    "Historia otwieranych plików Windows Explorer (RecentDocs) była modyfikowana w trakcie sesji ({}) i zawiera zaledwie {} wartości oraz {} podkluczy. Może to wskazywać na czyszczenie historii lub brak aktywności plikowej.",
+                                    "Windows Explorer file history (RecentDocs) was modified mid-session ({}) and contains only {} value(s) and {} subkey(s). This may indicate history clearing or minimal file activity.",
                                     last_write_str, num_values, num_subkeys
                                 ),
                             )
-                            .with_evidence("Czas modyfikacji klucza", last_write_str)
-                            .with_evidence("Liczba wpisów RecentDocs", num_values.to_string())
-                            .with_evidence("Liczba podkluczy rozszerzeń", num_subkeys.to_string())
-                            .with_evidence("Czas działania systemu", boot_info.uptime_formatted.clone())
-                            .with_evidence("Ścieżka rejestru", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RecentDocs".to_string()),
+                            .with_evidence("Key Modified Time", last_write_str)
+                            .with_evidence("RecentDocs Entry Count", num_values.to_string())
+                            .with_evidence("Extension Subkey Count", num_subkeys.to_string())
+                            .with_evidence("System Uptime", boot_info.uptime_formatted.clone())
+                            .with_evidence("Registry Path", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RecentDocs".to_string()),
                         );
                     }
                 }
@@ -1572,9 +1572,9 @@ fn check_explorer_mru_and_recent_clearing(report: &mut ScanReport) {
                 "Windows RunMRU App Tracking Disabled (Privacy Settings)",
                 FindingCategory::WindowsForensics,
                 VerdictLevel::Information,
-                "Śledzenie uruchamianych programów w oknie Uruchom (Win+R) jest wyłączone w ustawieniach prywatności Windows (Start_TrackProgs = 0 lub polisa NoInstrumentation). Historia RunMRU nie jest rejestrowana przez system.",
+                "Tracking of launched programs in the Run dialog (Win+R) is disabled in Windows privacy settings (Start_TrackProgs = 0 or NoInstrumentation policy). RunMRU history is not recorded by the system.",
             )
-            .with_evidence("Status śledzenia", "Wyłączone (Start_TrackProgs = 0 / NoInstrumentation)".to_string()),
+            .with_evidence("Tracking Status", "Disabled (Start_TrackProgs = 0 / NoInstrumentation)".to_string()),
         );
     }
 
@@ -1596,13 +1596,13 @@ fn check_explorer_mru_and_recent_clearing(report: &mut ScanReport) {
                                 FindingCategory::TamperingAndAntiForensics,
                                 VerdictLevel::Warning,
                                 format!(
-                                    "Katalog skrótów niedawno otwieranych plików (Recent) zawiera zaledwie {} plików .lnk przy czasie działania komputera {}. Może to wynikać z czyszczenia historii lub konfiguracji prywatności.",
+                                    "The Recent shortcuts directory contains only {} .lnk file(s) despite a system uptime of {}. This may result from history clearing or privacy settings.",
                                     lnk_count, boot_info.uptime_formatted
                                 ),
                             )
-                            .with_evidence("Ścieżka katalogu", recent_dir.to_string_lossy().to_string())
-                            .with_evidence("Liczba plików .lnk", lnk_count.to_string())
-                            .with_evidence("Czas działania systemu", boot_info.uptime_formatted.clone()),
+                            .with_evidence("Directory Path", recent_dir.to_string_lossy().to_string())
+                            .with_evidence(".lnk File Count", lnk_count.to_string())
+                            .with_evidence("System Uptime", boot_info.uptime_formatted.clone()),
                         );
                     }
                 }
@@ -1623,10 +1623,10 @@ fn check_explorer_mru_and_recent_clearing(report: &mut ScanReport) {
                                 "Windows JumpLists (AutomaticDestinations) Empty",
                                 FindingCategory::TamperingAndAntiForensics,
                                 VerdictLevel::Warning,
-                                "Katalog list szybkiego dostępu (JumpLists / AutomaticDestinations) jest pusty (0 plików). Wymaga weryfikacji pod kątem ręcznego czyszczenia lub ustawień prywatności.".to_string(),
+                                "The JumpLists directory (AutomaticDestinations) is empty (0 files). Requires verification for manual history clearing or privacy settings.".to_string(),
                             )
-                            .with_evidence("Ścieżka katalogu", auto_dest.to_string_lossy().to_string())
-                            .with_evidence("Czas działania systemu", boot_info.uptime_formatted.clone()),
+                            .with_evidence("Directory Path", auto_dest.to_string_lossy().to_string())
+                            .with_evidence("System Uptime", boot_info.uptime_formatted.clone()),
                         );
                     }
                 }
@@ -1676,14 +1676,14 @@ fn check_explorer_thumbcache_tampering(report: &mut ScanReport) {
                             FindingCategory::TamperingAndAntiForensics,
                             VerdictLevel::Warning,
                             format!(
-                                "Katalog bazy miniatur Windows Explorer (thumbcache_*.db) jest pusty (0 plików) przy czasie działania komputera {}. Może to wskazywać na wyczyszczenie miniatur (Disk Cleanup / Clear Explorer) lub wyłączone miniatury.",
+                                "The Windows Explorer thumbnail cache directory (thumbcache_*.db) is empty (0 files) with a system uptime of {}. This may indicate thumbnail cache clearing (Disk Cleanup / Clear Explorer) or disabled thumbnails.",
                                 boot_info.uptime_formatted
                             ),
                         )
-                        .with_evidence("Ścieżka katalogu", explorer_dir.to_string_lossy().to_string())
-                        .with_evidence("Liczba plików thumbcache_*.db", thumb_count.to_string())
-                        .with_evidence("Liczba plików iconcache_*.db", icon_count.to_string())
-                        .with_evidence("Czas działania systemu (Uptime)", boot_info.uptime_formatted),
+                        .with_evidence("Directory Path", explorer_dir.to_string_lossy().to_string())
+                        .with_evidence("thumbcache_*.db File Count", thumb_count.to_string())
+                        .with_evidence("iconcache_*.db File Count", icon_count.to_string())
+                        .with_evidence("System Uptime", boot_info.uptime_formatted),
                     );
                 } else if boot_info.uptime_secs > 1800 && thumb_count > 0 {
                     // 2. Check the OLDEST thumbcache creation time: only warn if ALL thumbcache files
@@ -1699,14 +1699,14 @@ fn check_explorer_thumbcache_tampering(report: &mut ScanReport) {
                                         FindingCategory::TamperingAndAntiForensics,
                                         VerdictLevel::Warning,
                                         format!(
-                                            "Wszystkie pliki bazy miniatur Windows Explorer zostały utworzone niedawno w trakcie bieżącej sesji (najstarszy plik utworzony {} s temu: {}), podczas gdy system Windows działa od {}. Może to wynikać z Disk Cleanup lub funkcji 'Clear explorer'.",
+                                            "All Windows Explorer thumbnail cache files were created recently during the current session (oldest file created {}s ago: {}), while Windows has been running for {}. This may indicate Disk Cleanup or a 'Clear explorer' action.",
                                             file_age_secs, created_ft_str, boot_info.uptime_formatted
                                         ),
                                     )
-                                    .with_evidence("Czas utworzenia najstarszego pliku thumbcache", created_ft_str)
-                                    .with_evidence("Wiek bazy miniatur", format!("{} sekund temu", file_age_secs))
-                                    .with_evidence("Rozmiar pliku indeksu (thumbcache_idx.db)", idx_file_size.map(|s| format!("{} bajtów", s)).unwrap_or_else(|| "N/A".to_string()))
-                                    .with_evidence("Czas działania systemu", boot_info.uptime_formatted),
+                                    .with_evidence("Oldest Thumbcache Created Time", created_ft_str)
+                                    .with_evidence("Thumbcache Age", format!("{} seconds ago", file_age_secs))
+                                    .with_evidence("Index File Size (thumbcache_idx.db)", idx_file_size.map(|s| format!("{} bytes", s)).unwrap_or_else(|| "N/A".to_string()))
+                                    .with_evidence("System Uptime", boot_info.uptime_formatted),
                                 );
                             }
                         }
@@ -1807,15 +1807,15 @@ pub fn scan_boot_log_content(content: &str, log_path: &std::path::Path) -> Vec<S
                             FindingCategory::TamperingAndAntiForensics,
                             vuln.verdict,
                             format!(
-                                "Dziennik rozruchu Windows (ntbtlog.txt) zawiera wpis o załadowaniu podatnego sterownika jądra (BYOVD): {}. Oznacza to próbę załadowania exploita ring0 podczas rozruchu systemu. {}",
+                                "The Windows boot log (ntbtlog.txt) contains an entry for a vulnerable kernel driver (BYOVD): {}. This indicates an attempt to load a Ring0 exploit driver during system startup. {}",
                                 vuln.driver_name, vuln.threat_description
                             ),
                         )
-                        .with_evidence("Ścieżka logu rozruchu", log_path.to_string_lossy().to_string())
-                        .with_evidence("Wykryty sterownik jądra", vuln.driver_name.to_string())
-                        .with_evidence("Wpis w ntbtlog.txt", trimmed.to_string())
-                        .with_evidence("Wektor ataku / CVE", vuln.cve_or_vector.to_string())
-                        .with_evidence("Opis zagrożenia", vuln.threat_description.to_string()),
+                        .with_evidence("Boot Log Path", log_path.to_string_lossy().to_string())
+                        .with_evidence("Detected Kernel Driver", vuln.driver_name.to_string())
+                        .with_evidence("ntbtlog.txt Entry", trimmed.to_string())
+                        .with_evidence("Attack Vector / CVE", vuln.cve_or_vector.to_string())
+                        .with_evidence("Threat Description", vuln.threat_description.to_string()),
                     );
                 }
             }
@@ -1895,14 +1895,14 @@ mod tests {
         let utf8_text = "Hello world";
         assert_eq!(decode_bytes_lossy_utf8_or_utf16(utf8_text.as_bytes()), "Hello world");
 
-        // UTF-16 LE z BOM (0xFF, 0xFE)
+        // UTF-16 LE with BOM (0xFF, 0xFE)
         let mut utf16_le_bom = vec![0xFF, 0xFE];
         for b in "Test Driver".encode_utf16() {
             utf16_le_bom.extend_from_slice(&b.to_le_bytes());
         }
         assert_eq!(decode_bytes_lossy_utf8_or_utf16(&utf16_le_bom), "Test Driver");
 
-        // UTF-16 LE bez BOM
+        // UTF-16 LE without BOM
         let mut utf16_le = Vec::new();
         for b in "Kernel Log".encode_utf16() {
             utf16_le.extend_from_slice(&b.to_le_bytes());

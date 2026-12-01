@@ -137,13 +137,13 @@ pub fn scan_jump_lists(report: &mut ScanReport) {
                                 FindingCategory::WindowsForensics,
                                 VerdictLevel::Detection,
                                 format!(
-                                    "Baza Jump Lists zarejestrowała dostęp do sfałszowanego procesu systemowego '{}': {}",
+                                    "Windows Jump Lists recorded access to a masqueraded system process '{}': {}",
                                     fake_name, extracted
                                 ),
                             )
-                            .with_evidence("Zarejestrowana ścieżka", extracted.clone())
-                            .with_evidence("Podszywanie pod proces", fake_name.to_string())
-                            .with_evidence("Plik bazy JumpList", file_name.clone()),
+                            .with_evidence("Recorded Path", extracted.clone())
+                            .with_evidence("Masqueraded As", fake_name.to_string())
+                            .with_evidence("Jump List Database", file_name.clone()),
                         );
                     }
                     continue;
@@ -181,15 +181,15 @@ pub fn scan_jump_lists(report: &mut ScanReport) {
                                         FindingCategory::WindowsForensics,
                                         VerdictLevel::Detection,
                                         format!(
-                                            "Baza list szybkiego dostępu (Jump Lists) oraz system plików potwierdziły obecność i aktywność pliku cheata na dysku w bieżącej sesji: {}.",
+                                            "Windows Jump Lists and the filesystem confirmed the presence and activity of a cheat file on disk in the current session: {}.",
                                             extracted
                                         ),
                                     )
-                                    .with_evidence("Zarejestrowana ścieżka", extracted.clone())
-                                    .with_evidence("Status pliku na dysku", "Istnieje na dysku (aktywny w bieżącej sesji)".to_string())
-                                    .with_evidence("Czas aktywności pliku", file_time_formatted.unwrap_or_else(|| "Bieżąca sesja".to_string()))
-                                    .with_evidence("Plik bazy JumpList", file_name.clone())
-                                    .with_evidence("Wykryte słowo kluczowe", kw.to_string()),
+                                    .with_evidence("Recorded Path", extracted.clone())
+                                    .with_evidence("Disk Status", "Present on disk (active in current session)".to_string())
+                                    .with_evidence("Activity Timestamp", file_time_formatted.unwrap_or_else(|| "Current session".to_string()))
+                                    .with_evidence("Jump List Database", file_name.clone())
+                                    .with_evidence("Matched Keyword", kw.to_string()),
                                 );
                             } else {
                                 report.add(
@@ -198,14 +198,14 @@ pub fn scan_jump_lists(report: &mut ScanReport) {
                                         FindingCategory::WindowsForensics,
                                         VerdictLevel::Warning,
                                         format!(
-                                            "Plik powiązany z cheatem został odnaleziony na dysku i widnieje w listach szybkiego dostępu (Jump Lists), lecz nie wykazuje aktywności w bieżącej sesji: {}.",
+                                            "A cheat-associated file was found on disk and referenced in Windows Jump Lists, but shows no activity in the current session: {}.",
                                             extracted
                                         ),
                                     )
-                                    .with_evidence("Zarejestrowana ścieżka", extracted.clone())
-                                    .with_evidence("Status pliku na dysku", "Istnieje na dysku (brak aktywności w bieżącej sesji)".to_string())
-                                    .with_evidence("Plik bazy JumpList", file_name.clone())
-                                    .with_evidence("Wykryte słowo kluczowe", kw.to_string()),
+                                    .with_evidence("Recorded Path", extracted.clone())
+                                    .with_evidence("Disk Status", "Present on disk (no activity in current session)".to_string())
+                                    .with_evidence("Jump List Database", file_name.clone())
+                                    .with_evidence("Matched Keyword", kw.to_string()),
                                 );
                             }
                         } else {
@@ -217,19 +217,19 @@ pub fn scan_jump_lists(report: &mut ScanReport) {
                                     FindingCategory::WindowsForensics,
                                     VerdictLevel::Warning,
                                     format!(
-                                        "Baza list szybkiego dostępu powłoki (Windows Jump Lists) zawiera historyczne odwołanie do pliku cheata, który został wcześniej usunięty z dysku: {}.",
+                                        "Windows Shell Jump Lists contain a historical reference to a cheat file that was previously deleted from disk: {}.",
                                         extracted
                                     ),
                                 )
-                                .with_evidence("Zarejestrowana ścieżka", extracted.clone())
-                                .with_evidence("Status pliku na dysku", "Usunięty (brak pliku na dysku)".to_string())
-                                .with_evidence("Kwalifikacja", "Historyczny artefakt powłoki Windows (plik usunięty w przeszłości)".to_string())
-                                .with_evidence("Plik bazy JumpList", file_name.clone())
+                                .with_evidence("Recorded Path", extracted.clone())
+                                .with_evidence("Disk Status", "Deleted (missing on disk)".to_string())
+                                .with_evidence("Classification", "Historical Windows shell artifact (file deleted previously)".to_string())
+                                .with_evidence("Jump List Database", file_name.clone())
                                 .with_evidence(
-                                    "Ostatnia modyfikacja bazy JumpList",
-                                    db_mtime_formatted.clone().unwrap_or_else(|| "Nieznana".to_string()),
+                                    "Jump List Last Modified",
+                                    db_mtime_formatted.clone().unwrap_or_else(|| "Unknown".to_string()),
                                 )
-                                .with_evidence("Wykryte słowo kluczowe", kw.to_string()),
+                                .with_evidence("Matched Keyword", kw.to_string()),
                             );
                         }
                         break;

@@ -26,7 +26,7 @@ impl AobPattern {
         let parts: Vec<&str> = hex_pattern.split_whitespace().collect();
 
         if parts.is_empty() {
-            return Err("Wzorzec AOB nie może być pusty".to_string());
+            return Err("AOB pattern cannot be empty".to_string());
         }
 
         let mut fallback_anchor: Option<(usize, u8)> = None;
@@ -38,12 +38,12 @@ impl AobPattern {
             } else {
                 if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(format!(
-                        "Nieprawidłowy token hex '{}' (oczekiwano dokładnie 2 cyfr szesnastkowych lub '??')",
+                        "Invalid hex token '{}' (expected exactly 2 hexadecimal digits or '??')",
                         part
                     ));
                 }
                 let byte = u8::from_str_radix(part, 16)
-                    .map_err(|e| format!("Błąd parsowania bajtu hex '{}': {}", part, e))?;
+                    .map_err(|e| format!("Failed to parse hex byte '{}': {}", part, e))?;
                 pattern.push(Some(byte));
                 if fallback_anchor.is_none() {
                     fallback_anchor = Some((idx, byte));
@@ -58,7 +58,7 @@ impl AobPattern {
 
         let (anchor_offset, anchor_byte) = preferred_anchor
             .or(fallback_anchor)
-            .ok_or_else(|| "Wzorzec AOB musi zawierać co najmniej jeden konkretny bajt (nie tylko ??)".to_string())?;
+            .ok_or_else(|| "AOB pattern must contain at least one concrete byte (cannot be all wildcards '??')".to_string())?;
 
         Ok(Self {
             name,
@@ -158,7 +158,7 @@ impl AobScannerEngine {
         let list = Vec::new();
 
         // Only unique, long wildcarded signatures of specific cheats should be added here.
-        // Never add short generic ASM sequences (np. 'mov rax; jmp rax' czy 'jmp rel32 int3'),
+        // Never add short generic ASM sequences (e.g. 'mov rax; jmp rax' or 'jmp rel32 int3'),
         // as HotSpot JVM JIT compiler (C1/C2) legally generates them for Java methods.
 
         Self::new(list)
