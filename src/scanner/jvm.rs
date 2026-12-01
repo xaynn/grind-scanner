@@ -104,6 +104,19 @@ pub struct MinecraftProcess {
 pub fn identify_minecraft_process(cmdline: &str) -> (bool, String) {
     let lower = cmdline.to_lowercase();
 
+    // 0. Reject Chromium/Electron launcher UI helper subprocesses (e.g. Lunar Client.exe --type=renderer / gpu-process / utility)
+    let is_electron_helper = lower.contains("--type=renderer")
+        || lower.contains("--type=gpu-process")
+        || lower.contains("--type=utility")
+        || lower.contains("--type=crashpad-handler")
+        || lower.contains("--type=zygote")
+        || lower.contains("--type=ppapi")
+        || lower.contains("--type=broker")
+        || lower.contains("--disable-gpu-sandbox");
+    if is_electron_helper {
+        return (false, "Launcher UI Electron/Chromium Subprocess".to_string());
+    }
+
     // 1. Check if this is a tooling / IDE / build daemon process
     let is_build_or_ide = lower.contains("gradle-daemon")
         || lower.contains("org.gradle")
@@ -316,8 +329,8 @@ pub fn find_minecraft_processes() -> Vec<MinecraftProcess> {
                 );
 
                 let lower_name = name.to_lowercase();
-                let is_candidate = lower_name == "javaw.exe"
-                    || lower_name == "java.exe"
+                let is_java_exe = lower_name == "javaw.exe" || lower_name == "java.exe";
+                let is_candidate = is_java_exe
                     || lower_name.contains("minecraft")
                     || lower_name.contains("lunar")
                     || lower_name.contains("badlion")
@@ -343,6 +356,22 @@ pub fn find_minecraft_processes() -> Vec<MinecraftProcess> {
                         CloseHandle(handle);
                     }
 
+                    // For non-java/javaw executables (e.g. Electron launcher UI "Lunar Client.exe",
+                    // "Badlion Client.exe", "PrismLauncher.exe"), verify the process actually hosts a JVM
+                    // (jvm.dll) so Chromium/Electron launcher UI processes are not mistaken for Minecraft instances.
+                    let (has_jvm, has_lwjgl) = if !is_java_exe {
+                        check_process_has_jvm_and_lwjgl(entry.th32ProcessID)
+                    } else {
+                        (true, false)
+                    };
+
+                    if !is_java_exe && !has_jvm {
+                        if Process32NextW(snapshot, &mut entry) == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+
                     let mut matched_mc = false;
                     let mut final_brand = String::new();
 
@@ -357,8 +386,12 @@ pub fn find_minecraft_processes() -> Vec<MinecraftProcess> {
                     // Fallback for PEB Command Line clearing / anti-forensic wiped buffer:
                     // Inspect loaded modules for jvm.dll and lwjgl/glfw/openal
                     if !matched_mc {
-                        let (has_jvm, has_lwjgl) = check_process_has_jvm_and_lwjgl(entry.th32ProcessID);
-                        if has_jvm && has_lwjgl {
+                        let (fb_jvm, fb_lwjgl) = if is_java_exe {
+                            check_process_has_jvm_and_lwjgl(entry.th32ProcessID)
+                        } else {
+                            (has_jvm, has_lwjgl)
+                        };
+                        if fb_jvm && fb_lwjgl {
                             matched_mc = true;
                             final_brand = if cmdline_opt.is_none() || cmdline_opt.as_ref().map(|s| s.trim().is_empty()).unwrap_or(false) {
                                 "Minecraft (Cloaked / PEB CommandLine Cleared)".to_string()
@@ -3468,6 +3501,102 @@ impl Drop for CachedOwnerHandles {
     }
 }
 
+/// Anti-handle-hijacking verification for Windows Service Host (`svchost.exe`).
+/// Legitimate Windows services (AudioSrv, PcaSvc, SysMain, BrokerInfrastructure, DcomLaunch, Appinfo)
+/// routinely hold `0x1478` / `PROCESS_VM_WRITE` handles to user processes.
+/// Returns `true` ONLY if all 4 integrity criteria pass:
+/// 1. Exact path is `%SystemRoot%\system32\svchost.exe`
+/// 2. Cryptographically signed via WinVerifyTrust (cert chain >= 2)
+/// 3. Spawned by `services.exe` (`%SystemRoot%\system32\services.exe`) with `-k ` service-group argument
+/// 4. Loaded module inspection finds NO injected unsigned non-system or volatile-directory DLLs
+fn is_authentic_uncompromised_svchost(
+    owner_pid: u32,
+    lower_path: &str,
+    is_signed: bool,
+    system32_prefix: &str,
+) -> bool {
+    let expected_svchost = format!("{}svchost.exe", system32_prefix);
+    if !is_signed || lower_path != expected_svchost {
+        return false;
+    }
+
+    // 3a. Must be spawned by genuine services.exe
+    let parent_pid = get_parent_process_id(owner_pid);
+    if parent_pid == 0 {
+        return false;
+    }
+    let (parent_name, parent_path) = get_process_info_by_pid(parent_pid);
+    let expected_services = format!("{}services.exe", system32_prefix);
+    if !parent_name.eq_ignore_ascii_case("services.exe")
+        || (!parent_path.is_empty() && parent_path.to_lowercase() != expected_services)
+    {
+        return false;
+    }
+
+    // 3b. When command line is readable, require standard `-k ` service host parameter
+    unsafe {
+        let h_query = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, owner_pid);
+        if !h_query.is_null() && h_query != INVALID_HANDLE_VALUE {
+            let cmd = get_process_command_line(h_query);
+            CloseHandle(h_query);
+            if let Some(c) = cmd {
+                let lc = c.to_lowercase();
+                if !lc.contains(" -k ") && !lc.contains("\t-k ") {
+                    return false;
+                }
+            }
+        }
+
+        // 4. Module integrity scan: detect DLL injection / handle hijacking inside svchost.exe
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, owner_pid);
+        if snap != INVALID_HANDLE_VALUE {
+            let sys_root = get_system_root_lower();
+            let mut mod_entry: MODULEENTRY32W = zeroed();
+            mod_entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+            let mut clean = true;
+            if Module32FirstW(snap, &mut mod_entry) != 0 {
+                loop {
+                    let mod_path = String::from_utf16_lossy(
+                        &mod_entry.szExePath[..mod_entry
+                            .szExePath
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(mod_entry.szExePath.len())],
+                    );
+                    let m_lower = mod_path.to_lowercase();
+                    let m_clean = m_lower.strip_prefix("\\??\\").unwrap_or(&m_lower);
+                    let in_sys = (m_clean.starts_with(&format!("{}\\system32\\", sys_root))
+                        || m_clean.starts_with(&format!("{}\\syswow64\\", sys_root))
+                        || m_clean.starts_with(&format!("{}\\winsxs\\", sys_root))
+                        || m_clean.starts_with(&format!("{}\\systemapps\\", sys_root)))
+                        && !crate::scanner::forensics::is_volatile_directory(m_clean);
+
+                    if !in_sys {
+                        // Any module loaded from a volatile dir (Temp/Downloads/Desktop) or unsigned non-system DLL
+                        // inside svchost.exe is a strong indicator of DLL injection / handle hijacking!
+                        if crate::scanner::forensics::is_volatile_directory(m_clean)
+                            || !crate::scanner::forensics::is_pe_signed(Path::new(&mod_path))
+                        {
+                            clean = false;
+                            break;
+                        }
+                    }
+
+                    if Module32NextW(snap, &mut mod_entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            if !clean {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
 /// Scans open process handles in the system using NtQuerySystemInformation(64) and detects
 /// external, unknown processes holding handles with memory write / manipulation permissions (PROCESS_VM_WRITE / OPERATION)
 /// directed straight to the Minecraft instance (e.g. external ghost cheats, read/write memory injection).
@@ -3685,10 +3814,20 @@ fn check_open_handles_to_minecraft(mc_pid: u32, report: &mut ScanReport) {
                         || lower_name.contains("minecraft")
                         || lower_name.contains("grind");
 
+                    let is_authentic_svchost = lower_name == "svchost.exe"
+                        && is_authentic_uncompromised_svchost(
+                            owner_pid,
+                            &lower_path,
+                            is_signed,
+                            &system32_prefix,
+                        );
+
         // A trusted process is:
-        // - either an official system process from System32,
+        // - either an official system process from System32 (or a verified, uncompromised svchost.exe service host),
         // - or an official parent launcher (Parent Process) or known tool that does NOT reside in a volatile folder (Desktop/Downloads/Temp/Root) AND possesses a valid Authenticode signature.
-                    let is_whitelisted = is_system_proc || ((is_known_tool_name || is_parent_launcher) && !in_volatile_dir && is_signed);
+                    let is_whitelisted = is_system_proc
+                        || is_authentic_svchost
+                        || ((is_known_tool_name || is_parent_launcher) && !in_volatile_dir && is_signed);
 
                     if !is_whitelisted {
                         if has_write_access {
@@ -3931,6 +4070,11 @@ mod tests {
         let (is_mc, brand) = identify_minecraft_process(oneclient_cmd);
         assert!(is_mc);
         assert_eq!(brand, "OneClient");
+
+        // Electron/Chromium Lunar Client launcher helper subprocess must NOT be treated as a Minecraft JVM
+        let lunar_electron = r#""C:\Users\user\AppData\Local\Programs\Lunar Client\Lunar Client.exe" --type=renderer --disable-gpu-sandbox"#;
+        let (is_mc_electron, _) = identify_minecraft_process(lunar_electron);
+        assert!(!is_mc_electron, "Electron launcher helper subprocess must not match as Minecraft JVM");
 
     // Gradle Daemon (should be rejected as non-Minecraft)
         let gradle_cmd = r#""C:\Java\bin\java.exe" -classpath org.gradle.launcher.daemon.bootstrap.GradleDaemon"#;

@@ -273,6 +273,40 @@ fn is_known_mc_browser_or_system_prefetch(lower_pf_name: &str) -> bool {
     const ALLOWED_EXACT_OR_PREFIX: &[&str] = &[
         "javaw",
         "java",
+        // Official JDK / JRE CLI tools that legitimately load jvm.dll
+        "jar",
+        "javac",
+        "javadoc",
+        "javap",
+        "javaws",
+        "jp2launcher",
+        "jcmd",
+        "jconsole",
+        "jdb",
+        "jdeps",
+        "jfr",
+        "jhsdb",
+        "jimage",
+        "jinfo",
+        "jlink",
+        "jmap",
+        "jmod",
+        "jpackage",
+        "jps",
+        "jrunscript",
+        "jshell",
+        "jstack",
+        "jstat",
+        "jstatd",
+        "jwebserver",
+        "keytool",
+        "kinit",
+        "klist",
+        "ktab",
+        "rmiregistry",
+        "serialver",
+        "unpack200",
+        "pack200",
         "minecraft",
         "minecraftlauncher",
         "prismlauncher",
@@ -627,6 +661,9 @@ mod tests {
         assert!(is_known_mc_browser_or_system_prefetch("lunar client.exe-abcdef12.pf"));
         assert!(is_known_mc_browser_or_system_prefetch("7zfm.exe-11111111.pf"));
         assert!(is_known_mc_browser_or_system_prefetch("notepad++.exe-22222222.pf"));
+        assert!(is_known_mc_browser_or_system_prefetch("jar.exe-26b9e204.pf"));
+        assert!(is_known_mc_browser_or_system_prefetch("javac.exe-9cb6dee4.pf"));
+        assert!(is_known_mc_browser_or_system_prefetch("jcmd.exe-abcdef01.pf"));
         assert!(!is_known_mc_browser_or_system_prefetch("grind_scanner.exe-33333333.pf"));
         assert!(!is_known_mc_browser_or_system_prefetch("random_injector.exe-44444444.pf"));
     }
