@@ -555,8 +555,12 @@ fn check_cmd_module_injection(
                                 let from_system_dir = mod_path_lower.starts_with(&system32_prefix)
                                     || mod_path_lower.starts_with(&syswow64_prefix);
 
-                                // Stock Windows 11 console/shell extensions and modern Notepad can legitimately load
-                                // system network DLLs; downgrade to Warning for manual screenshare verification.
+                                // Stock Windows 11 Notepad/Calculator legitimately load System32 wininet/ws2_32;
+                                // only warn on cmd.exe or DLLs loaded from outside Windows system directories.
+                                if from_system_dir && !name.eq_ignore_ascii_case("cmd.exe") {
+                                    break;
+                                }
+
                                 let note = if from_system_dir {
                                     "The library originates from the Windows system directory (possibly a legitimate shell/Win11 component — requires verification)."
                                 } else {

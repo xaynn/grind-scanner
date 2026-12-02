@@ -4,6 +4,9 @@ use std::io::Write;
 
 pub fn is_sensitive_opsec_evidence(key: &str) -> bool {
     let lower = key.to_lowercase();
+    if lower.contains("authenticode") {
+        return false;
+    }
     lower.contains("matched keyword")
         || lower.contains("matched rule")
         || lower.contains("matched signature")

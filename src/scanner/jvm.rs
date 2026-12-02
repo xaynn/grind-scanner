@@ -24,8 +24,8 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::ProcessStatus::GetModuleFileNameExW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetProcessId, GetProcessTimes, OpenProcess, OpenThread,
-    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-    THREAD_QUERY_INFORMATION,
+    QueryFullProcessImageNameW, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_VM_READ, THREAD_QUERY_INFORMATION,
 };
 
 const PAGE_NOACCESS_VAL: u32 = 0x01;
@@ -863,6 +863,23 @@ fn is_known_benign_mod_native(name: &str, path: &str) -> Option<&'static str> {
     }
     if lower_name.contains("sqlite") || lower_name.contains("leveldb") || lower_name.contains("netty_transport") {
         return Some("Database / Netty Native Transport");
+    }
+    if lower_path.contains("\\lwjgl")
+        && matches!(
+            lower_name.as_str(),
+            "spirv-cross.dll"
+                | "shaderc.dll"
+                | "freetype.dll"
+                | "harfbuzz.dll"
+                | "msdfgen.dll"
+                | "meshoptimizer.dll"
+                | "zstd.dll"
+                | "bgfx.dll"
+                | "ktx.dll"
+                | "stb.dll"
+        )
+    {
+        return Some("LWJGL 3 Native Library");
     }
     None
 }
@@ -3572,10 +3589,13 @@ fn is_authentic_uncompromised_svchost(
                         && !crate::scanner::forensics::is_volatile_directory(m_clean);
 
                     if !in_sys {
-                        // Any module loaded from a volatile dir (Temp/Downloads/Desktop) or unsigned non-system DLL
-                        // inside svchost.exe is a strong indicator of DLL injection / handle hijacking!
+                        let in_program_files = m_clean.contains(":\\program files\\")
+                            || m_clean.contains(":\\program files (x86)\\");
+                        // Any module loaded from a volatile dir (Temp/Downloads/Desktop/Public) or an unsigned DLL
+                        // outside Windows / Program Files inside svchost.exe indicates DLL injection / handle hijacking!
                         if crate::scanner::forensics::is_volatile_directory(m_clean)
-                            || !crate::scanner::forensics::is_pe_signed(Path::new(&mod_path))
+                            || (!in_program_files
+                                && !crate::scanner::forensics::is_pe_signed(Path::new(&mod_path)))
                         {
                             clean = false;
                             break;
@@ -3852,7 +3872,7 @@ fn check_open_handles_to_minecraft(mc_pid: u32, report: &mut ScanReport) {
                             .with_evidence("Granted Access", access_desc)
                             .with_evidence("Minecraft PID", mc_pid.to_string())
                             .with_evidence("Process Path", if owner_path.is_empty() { "Unavailable".to_string() } else { owner_path })
-                            .with_evidence("Authenticode Signature", if is_signed { "YES (Valid signature)".to_string() } else { "NO (No valid publisher certificate)".to_string() });
+                            .with_evidence("Authenticode Signed", if is_signed { "YES (Valid signature)".to_string() } else { "NO (No valid publisher certificate)".to_string() });
 
                             if in_volatile_dir {
                                 finding = finding.with_evidence("File Location", "Volatile directory (Desktop/Downloads/Temp) - high suspicion of masquerading".to_string());
@@ -3880,7 +3900,7 @@ fn check_open_handles_to_minecraft(mc_pid: u32, report: &mut ScanReport) {
                             .with_evidence("Granted Access", format!("0x{:08X} (PROCESS_VM_READ)", access))
                             .with_evidence("Minecraft PID", mc_pid.to_string())
                             .with_evidence("Process Path", if owner_path.is_empty() { "Unavailable".to_string() } else { owner_path })
-                            .with_evidence("Authenticode Signature", if is_signed { "YES (Valid signature)".to_string() } else { "NO (No valid publisher certificate)".to_string() });
+                            .with_evidence("Authenticode Signed", if is_signed { "YES (Valid signature)".to_string() } else { "NO (No valid publisher certificate)".to_string() });
 
                             if in_volatile_dir {
                                 finding = finding.with_evidence("File Location", "Volatile directory (Desktop/Downloads/Temp) - high suspicion of external cheat".to_string());
@@ -3895,20 +3915,20 @@ fn check_open_handles_to_minecraft(mc_pid: u32, report: &mut ScanReport) {
     }
 }
 
-/// Retrieves filename and full executable path based on PID
+/// Retrieves filename and full executable path based on PID.
+/// Uses `PROCESS_QUERY_LIMITED_INFORMATION` + `QueryFullProcessImageNameW` first so
+/// Windows Protected Processes (PPL) like `services.exe` / `svchost.exe` and UWP/WindowsApps
+/// processes resolve their true full executable path cleanly.
 pub fn get_process_info_by_pid(pid: u32) -> (String, String) {
     unsafe {
-        let handle = OpenProcess(
-            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
-            0,
-            pid,
-        );
-        if !handle.is_null() {
+        let limited_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if !limited_handle.is_null() && limited_handle != INVALID_HANDLE_VALUE {
             let mut buf = [0u16; 1024];
-            let len = GetModuleFileNameExW(handle, std::ptr::null_mut(), buf.as_mut_ptr(), 1024);
-            CloseHandle(handle);
-            if len > 0 {
-                let full_path = String::from_utf16_lossy(&buf[..len as usize]);
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(limited_handle, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(limited_handle);
+            if ok != 0 && len > 0 {
+                let full_path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
                 let file_name = Path::new(&full_path)
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -3918,7 +3938,27 @@ pub fn get_process_info_by_pid(pid: u32) -> (String, String) {
             }
         }
 
-        // Fallback: ToolHelp snapshot
+        let handle = OpenProcess(
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+            0,
+            pid,
+        );
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            let mut buf = [0u16; 1024];
+            let len = GetModuleFileNameExW(handle, std::ptr::null_mut(), buf.as_mut_ptr(), 1024);
+            CloseHandle(handle);
+            if len > 0 {
+                let full_path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+                let file_name = Path::new(&full_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&full_path)
+                    .to_string();
+                return (file_name, full_path);
+            }
+        }
+
+        // Fallback: ToolHelp snapshot (returns filename only, leaving full_path empty rather than faking a path)
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot != INVALID_HANDLE_VALUE {
             let mut entry: PROCESSENTRY32W = zeroed();
@@ -3929,7 +3969,7 @@ pub fn get_process_info_by_pid(pid: u32) -> (String, String) {
                         CloseHandle(snapshot);
                         let name_len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                         let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
-                        return (name.clone(), name);
+                        return (name, String::new());
                     }
                     if Process32NextW(snapshot, &mut entry) == 0 {
                         break;
@@ -4553,5 +4593,95 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn test_authentic_svchost_verification_on_live_system() {
+        let sys_root = get_system_root_lower();
+        let system32_prefix = format!("{}\\system32\\", sys_root);
+        let svchost_path = format!("{}svchost.exe", system32_prefix);
+        let is_signed = crate::scanner::forensics::is_pe_signed(Path::new(&svchost_path));
+        assert!(
+            is_signed,
+            "Genuine C:\\Windows\\System32\\svchost.exe must pass WinVerifyTrust + catalog + cert chain >= 2"
+        );
+
+        // Find live svchost.exe processes and verify authentic verification succeeds
+        let mut tested = 0usize;
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap != INVALID_HANDLE_VALUE {
+                let mut entry: PROCESSENTRY32W = zeroed();
+                entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+                if Process32FirstW(snap, &mut entry) != 0 {
+                    loop {
+                        let name_len = entry
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
+                        if name.eq_ignore_ascii_case("svchost.exe") {
+                            let (_, full_path) = get_process_info_by_pid(entry.th32ProcessID);
+                            let lower_p = full_path.to_lowercase();
+                            if lower_p == svchost_path {
+                                assert!(
+                                    is_authentic_uncompromised_svchost(
+                                        entry.th32ProcessID,
+                                        &lower_p,
+                                        is_signed,
+                                        &system32_prefix,
+                                    ),
+                                    "Live genuine svchost.exe (PID {}) must pass is_authentic_uncompromised_svchost",
+                                    entry.th32ProcessID
+                                );
+                                tested += 1;
+                                if tested >= 5 {
+                                    break;
+                                }
+                            }
+                        }
+                        if Process32NextW(snap, &mut entry) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snap);
+            }
+        }
+        assert!(tested > 0, "Expected at least one live svchost.exe process on Windows");
+
+        // Spoofed svchost.exe from Desktop MUST be rejected
+        assert!(!is_authentic_uncompromised_svchost(
+            std::process::id(),
+            "c:\\users\\user\\desktop\\svchost.exe",
+            true,
+            &system32_prefix,
+        ));
+    }
+
+    #[test]
+    fn test_lwjgl_34_natives_recognized() {
+        assert!(is_known_benign_mod_native(
+            "spirv-cross.dll",
+            r"C:\Users\szy\AppData\Local\Temp\lwjgl_szy\3.4.1+2\x64\spirv-cross.dll"
+        )
+        .is_some());
+        assert!(is_known_benign_mod_native(
+            "shaderc.dll",
+            r"C:\Users\szy\AppData\Local\Temp\lwjgl_szy\3.4.1+2\x64\shaderc.dll"
+        )
+        .is_some());
+        assert!(is_known_benign_mod_native(
+            "freetype.dll",
+            r"C:\Users\szy\AppData\Local\Temp\lwjgl_szy\3.4.1+2\x64\freetype.dll"
+        )
+        .is_some());
+        // Outside lwjgl folder should NOT be blindly whitelisted
+        assert!(is_known_benign_mod_native(
+            "shaderc.dll",
+            r"C:\Users\szy\Desktop\shaderc.dll"
+        )
+        .is_none());
     }
 }
