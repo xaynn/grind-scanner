@@ -884,6 +884,268 @@ fn is_known_benign_mod_native(name: &str, path: &str) -> Option<&'static str> {
     None
 }
 
+/// Pure-Rust, zero-unsafe on-disk PE Export Table inspector.
+/// Returns `true` if the PE file exports at least one function whose name starts with any of `prefixes`
+/// (ASCII case-insensitive). Used to defeat DLL name masquerading (e.g. a private cheat renamed to
+/// `shaderc.dll`, `spirv-cross.dll`, `lwjgl_hack.dll`, or `c2me_helper.dll`).
+fn pe_exports_any_prefix(path: &Path, prefixes: &[&str]) -> bool {
+    use std::io::{Seek, SeekFrom};
+
+    if prefixes.is_empty() || !path.is_file() {
+        return false;
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+
+    // 1. DOS header -> e_lfanew
+    let mut dos = [0u8; 64];
+    if file.read_exact(&mut dos).is_err() || dos[0] != b'M' || dos[1] != b'Z' {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as u64;
+
+    // 2. PE signature + COFF header (24 bytes)
+    if file.seek(SeekFrom::Start(pe_off)).is_err() {
+        return false;
+    }
+    let mut pe_coff = [0u8; 24];
+    if file.read_exact(&mut pe_coff).is_err() || &pe_coff[0..4] != b"PE\0\0" {
+        return false;
+    }
+    let num_sections = u16::from_le_bytes([pe_coff[6], pe_coff[7]]) as usize;
+    let opt_header_size = u16::from_le_bytes([pe_coff[20], pe_coff[21]]) as usize;
+    if num_sections == 0 || num_sections > 128 || opt_header_size < 112 || opt_header_size > 4096 {
+        return false;
+    }
+
+    // 3. Optional header -> Export DataDirectory[0] RVA
+    let mut opt = vec![0u8; opt_header_size];
+    if file.read_exact(&mut opt).is_err() {
+        return false;
+    }
+    let magic = u16::from_le_bytes([opt[0], opt[1]]);
+    let export_dir_off = match magic {
+        0x10B => 96usize,  // PE32
+        0x20B => 112usize, // PE32+
+        _ => return false,
+    };
+    if opt.len() < export_dir_off + 8 {
+        return false;
+    }
+    let export_rva = u32::from_le_bytes([
+        opt[export_dir_off],
+        opt[export_dir_off + 1],
+        opt[export_dir_off + 2],
+        opt[export_dir_off + 3],
+    ]);
+    let export_size = u32::from_le_bytes([
+        opt[export_dir_off + 4],
+        opt[export_dir_off + 5],
+        opt[export_dir_off + 6],
+        opt[export_dir_off + 7],
+    ]);
+    if export_rva == 0 || export_size < 40 {
+        return false;
+    }
+
+    // 4. Section headers (40 bytes each) for RVA -> file offset translation
+    let mut sec_buf = vec![0u8; num_sections * 40];
+    if file.read_exact(&mut sec_buf).is_err() {
+        return false;
+    }
+    let mut sections: Vec<(u32, u32, u32)> = Vec::with_capacity(num_sections);
+    for i in 0..num_sections {
+        let s = &sec_buf[i * 40..(i + 1) * 40];
+        let v_size = u32::from_le_bytes([s[8], s[9], s[10], s[11]]);
+        let v_addr = u32::from_le_bytes([s[12], s[13], s[14], s[15]]);
+        let raw_size = u32::from_le_bytes([s[16], s[17], s[18], s[19]]);
+        let raw_ptr = u32::from_le_bytes([s[20], s[21], s[22], s[23]]);
+        let span = v_size.max(raw_size);
+        if span > 0 {
+            sections.push((v_addr, span, raw_ptr));
+        }
+    }
+
+    let rva_to_offset = |rva: u32| -> Option<u64> {
+        for &(va, span, raw_ptr) in &sections {
+            if rva >= va && (rva - va) < span {
+                return Some((raw_ptr as u64).checked_add((rva - va) as u64)?);
+            }
+        }
+        None
+    };
+
+    // 5. IMAGE_EXPORT_DIRECTORY (40 bytes)
+    let Some(exp_file_off) = rva_to_offset(export_rva) else {
+        return false;
+    };
+    if file.seek(SeekFrom::Start(exp_file_off)).is_err() {
+        return false;
+    }
+    let mut exp_dir = [0u8; 40];
+    if file.read_exact(&mut exp_dir).is_err() {
+        return false;
+    }
+    let num_names = u32::from_le_bytes([exp_dir[24], exp_dir[25], exp_dir[26], exp_dir[27]]) as usize;
+    let names_rva = u32::from_le_bytes([exp_dir[32], exp_dir[33], exp_dir[34], exp_dir[35]]);
+    if num_names == 0 || names_rva == 0 {
+        return false;
+    }
+
+    let capped_names = num_names.min(4096);
+    let Some(names_off) = rva_to_offset(names_rva) else {
+        return false;
+    };
+    if file.seek(SeekFrom::Start(names_off)).is_err() {
+        return false;
+    }
+    let mut rva_table = vec![0u8; capped_names * 4];
+    if file.read_exact(&mut rva_table).is_err() {
+        return false;
+    }
+
+    let lower_prefixes: Vec<String> = prefixes.iter().map(|p| p.to_ascii_lowercase()).collect();
+    let mut name_buf = [0u8; 128];
+
+    for chunk in rva_table.chunks_exact(4) {
+        let name_rva = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let Some(name_off) = rva_to_offset(name_rva) else {
+            continue;
+        };
+        if file.seek(SeekFrom::Start(name_off)).is_err() {
+            continue;
+        }
+        let n = match file.read(&mut name_buf) {
+            Ok(n) if n > 0 => n,
+            _ => continue,
+        };
+        let end = name_buf[..n].iter().position(|&b| b == 0).unwrap_or(n);
+        if let Ok(export_name) = std::str::from_utf8(&name_buf[..end]) {
+            let export_lower = export_name.to_ascii_lowercase();
+            if lower_prefixes.iter().any(|p| export_lower.starts_with(p)) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Verifies on-disk PE export symbols (and adjacent `lwjgl.dll` for LWJGL 3.4+ natives)
+/// so an obfuscated private cheat renamed to `shaderc.dll`, `spirv-cross.dll`, `c2me.dll`,
+/// `tokenizers.dll`, etc. cannot bypass module verification.
+fn verify_benign_mod_native_on_disk(name: &str, path: &Path, is_signed: bool) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let lower_name = name.to_lowercase();
+
+    // LWJGL 3.4+ native helper libraries: require BOTH adjacent lwjgl.dll AND genuine C/JNI export symbols
+    let lwjgl_expected: Option<&[&str]> = match lower_name.as_str() {
+        "spirv-cross.dll" => Some(&["spvc_"]),
+        "shaderc.dll" => Some(&["shaderc_"]),
+        "freetype.dll" => Some(&["ft_init_freetype", "ft_new_face"]),
+        "harfbuzz.dll" => Some(&["hb_buffer_create", "hb_shape"]),
+        "msdfgen.dll" => Some(&["msdfgen"]),
+        "meshoptimizer.dll" => Some(&["meshopt_"]),
+        "zstd.dll" => Some(&["zstd_compress", "zstd_decompress"]),
+        "bgfx.dll" => Some(&["bgfx_"]),
+        "ktx.dll" => Some(&["ktxt", "ktx_"]),
+        "stb.dll" => Some(&["stbi_"]),
+        _ => None,
+    };
+    if let Some(prefixes) = lwjgl_expected {
+        let has_adjacent_lwjgl = path
+            .parent()
+            .map(|dir| dir.join("lwjgl.dll").is_file() || dir.join("lwjgl32.dll").is_file())
+            .unwrap_or(false);
+        return has_adjacent_lwjgl && pe_exports_any_prefix(path, prefixes);
+    }
+
+    // Signed official SDKs (Epic Games EOSSDK, Microsoft ONNX Runtime) pass if Authenticode-verified
+    if is_signed {
+        return true;
+    }
+
+    // Unsigned open-source mod natives: require genuine library export symbols
+    if lower_name.contains("c2me") {
+        return pe_exports_any_prefix(path, &["java_", "c2me"]);
+    }
+    if lower_name.contains("opus") {
+        return pe_exports_any_prefix(path, &["opus_", "java_"]);
+    }
+    if lower_name.contains("rnnoise") {
+        return pe_exports_any_prefix(path, &["rnnoise_", "java_"]);
+    }
+    if lower_name.contains("speex") {
+        return pe_exports_any_prefix(path, &["speex_", "java_"]);
+    }
+    if lower_name.contains("lame") {
+        return pe_exports_any_prefix(path, &["lame_", "java_"]);
+    }
+    if lower_name.contains("onnxruntime") {
+        return pe_exports_any_prefix(path, &["ortgetapibase", "ort"]);
+    }
+    if lower_name.contains("eos_jni") || lower_name.contains("eossdk") {
+        return pe_exports_any_prefix(path, &["eos_", "java_"]);
+    }
+    if lower_name.starts_with("libwinpthread") {
+        return pe_exports_any_prefix(path, &["pthread_"]);
+    }
+    if lower_name.starts_with("libgcc_s") || lower_name.starts_with("libstdc++") {
+        return pe_exports_any_prefix(path, &["_z", "__gcc", "__gxx", "_unwind_"]);
+    }
+    if lower_name.contains("tokenizers") {
+        return pe_exports_any_prefix(path, &["java_ai_djl_", "java_"]);
+    }
+    if lower_name.contains("sqlite") {
+        return pe_exports_any_prefix(path, &["sqlite3_", "java_org_sqlite_"]);
+    }
+    if lower_name.contains("leveldb") {
+        return pe_exports_any_prefix(path, &["leveldb_", "java_"]);
+    }
+    if lower_name.contains("netty_transport") {
+        return pe_exports_any_prefix(path, &["java_io_netty_"]);
+    }
+    false
+}
+
+/// Verifies on-disk PE export symbols for core Minecraft native libraries (`lwjgl*`, `glfw*`, `openal*`,
+/// `jemalloc*`, `jna*`, `flatlaf*`, `discord-rpc.dll`) so a cheat renamed to `lwjgl_hack.dll` or `glfw_cheat.dll`
+/// cannot bypass `check_loaded_modules`.
+fn verify_mc_native_on_disk(lower_name: &str, path: &Path, is_signed: bool) -> bool {
+    if is_signed {
+        return true;
+    }
+    if !path.is_file() {
+        return false;
+    }
+    if lower_name.starts_with("lwjgl") {
+        return pe_exports_any_prefix(path, &["java_org_lwjgl_", "org_lwjgl_", "lwjgl"]);
+    }
+    if lower_name.starts_with("glfw") {
+        return pe_exports_any_prefix(path, &["glfwinit", "java_org_lwjgl_glfw_"]);
+    }
+    if lower_name.starts_with("openal") {
+        return pe_exports_any_prefix(path, &["alcopendevice", "algensources"]);
+    }
+    if lower_name.starts_with("jemalloc") {
+        return pe_exports_any_prefix(path, &["je_malloc", "malloc"]);
+    }
+    if lower_name.starts_with("jnidispatch") || lower_name.starts_with("jna") {
+        return pe_exports_any_prefix(path, &["java_com_sun_jna_"]);
+    }
+    if lower_name.starts_with("flatlaf") {
+        return pe_exports_any_prefix(path, &["java_com_formdev_flatlaf_"]);
+    }
+    if lower_name == "discord-rpc.dll" || lower_name == "discord_game_sdk.dll" {
+        return pe_exports_any_prefix(path, &["discord_initialize", "discordcreate"]);
+    }
+    false
+}
+
 /// Returns true if the match at `pos..pos+needle.len()` inside `buf` is bounded by non-alphanumeric bytes
 /// on every side where `needle` starts/ends with an alphanumeric character (so short needles cannot match
 /// inside unrelated C++/Rust identifiers such as `InvalidClient` or `BuildClient`, while package prefixes
@@ -1026,9 +1288,13 @@ fn check_loaded_modules(
                     }
                 }
 
-                // Ignore standard lwjgl/openal/jna/flatlaf/discord-rpc libraries by filename
-                // (never by arbitrary parent directory name, which could be spoofed).
-                let is_mc_native = lower_name.starts_with("lwjgl")
+                let path_obj = Path::new(&mod_path);
+                let is_signed = path_obj.is_file() && crate::scanner::forensics::is_pe_signed(path_obj);
+                let in_volatile = crate::scanner::forensics::is_volatile_directory(&lower_path);
+
+                // Ignore standard lwjgl/openal/jna/flatlaf/discord-rpc libraries ONLY when their on-disk
+                // PE export table matches genuine native symbols (or valid Authenticode) AND no cheat strings exist!
+                let is_mc_native_name = lower_name.starts_with("lwjgl")
                     || lower_name.starts_with("openal")
                     || lower_name.starts_with("glfw")
                     || lower_name.starts_with("jemalloc")
@@ -1037,8 +1303,32 @@ fn check_loaded_modules(
                     || lower_name.starts_with("flatlaf")
                     || lower_name == "discord-rpc.dll"
                     || lower_name == "discord_game_sdk.dll";
+                let is_mc_native = is_mc_native_name
+                    && verify_mc_native_on_disk(&lower_name, path_obj, is_signed);
 
-                let is_known_benign = is_known_benign_mod_native(&mod_name, &mod_path);
+                if is_mc_native_name {
+                    if let Some(cheat_trigger) = check_dll_for_embedded_cheat_strings(path_obj) {
+                        report.add(
+                            ScanFinding::new(
+                                format!("Spoofed Malicious Module Masquerading as Minecraft Native ({})", mod_name),
+                                FindingCategory::MinecraftRuntime,
+                                VerdictLevel::Detection,
+                                format!(
+                                    "Module '{}' uses a core Minecraft native name, but contains embedded cheat signatures: {}. Masquerading attempt detected!",
+                                    mod_name, cheat_trigger
+                                ),
+                            )
+                            .with_evidence("Module Name", mod_name.clone())
+                            .with_evidence("Module Path", mod_path.clone())
+                            .with_evidence("Cheat Trigger", cheat_trigger),
+                        );
+                    }
+                }
+
+                // Benign mod natives must ALSO pass on-disk PE export verification (prevents private obfuscated
+                // cheats renamed to shaderc.dll / spirv-cross.dll / c2me.dll / sqlite.dll from bypassing alerts).
+                let is_known_benign = is_known_benign_mod_native(&mod_name, &mod_path)
+                    .filter(|_| verify_benign_mod_native_on_disk(&mod_name, path_obj, is_signed));
 
                 // Verify Windows system directory using %SystemRoot% - eliminate staging folders (Temp, Tasks, Tracing)
                 let sys_root = get_system_root_lower();
@@ -1053,7 +1343,10 @@ fn check_loaded_modules(
                     && !clean_lower_path.contains("\\tasks\\")
                     && !clean_lower_path.contains("\\tracing\\");
 
-                let is_jre = lower_path.contains("\\bin\\")
+                // JRE binaries can NEVER reside in volatile directories (Temp/Downloads/Desktop/Public)
+                // — prevents bypass via `Temp\java\bin\cheat.dll`.
+                let is_jre = !in_volatile
+                    && lower_path.contains("\\bin\\")
                     && (lower_path.contains("java") || lower_path.contains("jdk") || lower_path.contains("jre") || lower_path.contains("runtime"));
 
                 let is_overlay_name = lower_name.contains("discordhook")
@@ -1064,10 +1357,6 @@ fn check_loaded_modules(
                     || lower_name.contains("nvd3d")
                     || lower_name.contains("overwolf")
                     || lower_name.contains("medallive");
-
-                let path_obj = Path::new(&mod_path);
-                let is_signed = path_obj.is_file() && crate::scanner::forensics::is_pe_signed(path_obj);
-                let in_volatile = crate::scanner::forensics::is_volatile_directory(&lower_path);
 
                 if let Some(benign_tech) = is_known_benign {
                     // Anti-spoofing check: ALWAYS scan benign-named mod DLLs for high-specificity cheat
@@ -4683,5 +4972,42 @@ mod tests {
             r"C:\Users\szy\Desktop\shaderc.dll"
         )
         .is_none());
+    }
+
+    #[test]
+    fn test_pe_export_table_anti_masquerading() {
+        let sys_root = get_system_root_lower();
+        let kernel32 = PathBuf::from(format!("{}\\system32\\kernel32.dll", sys_root));
+        if kernel32.is_file() {
+            assert!(
+                pe_exports_any_prefix(&kernel32, &["createfile", "getcurrentprocess"]),
+                "PE export parser must find standard kernel32.dll exports"
+            );
+            assert!(
+                !pe_exports_any_prefix(&kernel32, &["spvc_", "shaderc_", "java_org_lwjgl_"]),
+                "PE export parser must not false-match absent export prefixes"
+            );
+        }
+
+        // Spoofed unsigned DLL named shaderc.dll inside a fake lwjgl directory with no shaderc_ exports MUST fail!
+        let fake_dir = std::env::temp_dir().join("lwjgl_spoof_test");
+        let _ = std::fs::create_dir_all(&fake_dir);
+        let fake_lwjgl = fake_dir.join("lwjgl.dll");
+        let fake_shaderc = fake_dir.join("shaderc.dll");
+        let _ = std::fs::write(&fake_lwjgl, b"MZ\0\0fake_lwjgl_payload");
+        let _ = std::fs::write(&fake_shaderc, b"MZ\0\0obfuscated_private_cheat_no_exports");
+
+        assert!(
+            !verify_benign_mod_native_on_disk("shaderc.dll", &fake_shaderc, false),
+            "Spoofed shaderc.dll without genuine shaderc_ PE exports must be rejected"
+        );
+        assert!(
+            !verify_mc_native_on_disk("lwjgl.dll", &fake_lwjgl, false),
+            "Spoofed lwjgl.dll without genuine Java_org_lwjgl_ PE exports must be rejected"
+        );
+
+        let _ = std::fs::remove_file(&fake_lwjgl);
+        let _ = std::fs::remove_file(&fake_shaderc);
+        let _ = std::fs::remove_dir(&fake_dir);
     }
 }

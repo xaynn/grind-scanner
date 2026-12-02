@@ -270,7 +270,9 @@ fn is_known_mc_browser_or_system_prefetch(lower_pf_name: &str) -> bool {
     let exe_part = lower_pf_name.rsplit_once('-').map_or(lower_pf_name, |(p, _)| p);
     let stem = exe_part.strip_suffix(".exe").unwrap_or(exe_part);
 
-    const ALLOWED_EXACT_OR_PREFIX: &[&str] = &[
+    // Use exact stem matching (never wildcard `chrome_*` / `discord_*` / `java_*` prefixes)
+    // so an injector renamed to `chrome_inject.exe` or `java_cheat.exe` cannot bypass Prefetch checks.
+    const ALLOWED_EXACT: &[&str] = &[
         "javaw",
         "java",
         // Official JDK / JRE CLI tools that legitimately load jvm.dll
@@ -307,20 +309,28 @@ fn is_known_mc_browser_or_system_prefetch(lower_pf_name: &str) -> bool {
         "serialver",
         "unpack200",
         "pack200",
+        // Legitimate Minecraft launchers
         "minecraft",
         "minecraftlauncher",
+        "minecraft launcher",
         "prismlauncher",
+        "prism launcher",
         "multimc",
         "atlauncher",
         "sklauncher",
         "gdlauncher",
         "modrinth",
+        "modrinth app",
         "curseforge",
         "tlauncher",
         "feather",
+        "feather launcher",
         "lunar",
+        "lunar client",
         "badlion",
+        "badlion client",
         "overwolf",
+        // Browsers, archivers, editors, and core OS hosts
         "chrome",
         "firefox",
         "msedge",
@@ -342,12 +352,7 @@ fn is_known_mc_browser_or_system_prefetch(lower_pf_name: &str) -> bool {
         "shellexperiencehost",
     ];
 
-    ALLOWED_EXACT_OR_PREFIX.iter().any(|&allowed| {
-        stem == allowed
-            || stem.starts_with(&format!("{} ", allowed))
-            || stem.starts_with(&format!("{}-", allowed))
-            || stem.starts_with(&format!("{}_", allowed))
-    })
+    ALLOWED_EXACT.contains(&stem)
 }
 
 /// Verifies whether a Prefetch file genuinely belongs to the currently executing Grind Scanner binary
@@ -666,5 +671,10 @@ mod tests {
         assert!(is_known_mc_browser_or_system_prefetch("jcmd.exe-abcdef01.pf"));
         assert!(!is_known_mc_browser_or_system_prefetch("grind_scanner.exe-33333333.pf"));
         assert!(!is_known_mc_browser_or_system_prefetch("random_injector.exe-44444444.pf"));
+        // Masqueraded injector names using browser/OS prefixes must NEVER be whitelisted
+        assert!(!is_known_mc_browser_or_system_prefetch("chrome_inject.exe-55555555.pf"));
+        assert!(!is_known_mc_browser_or_system_prefetch("discord_loader.exe-66666666.pf"));
+        assert!(!is_known_mc_browser_or_system_prefetch("java_cheat.exe-77777777.pf"));
+        assert!(!is_known_mc_browser_or_system_prefetch("svchost_bypass.exe-88888888.pf"));
     }
 }
