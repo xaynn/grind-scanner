@@ -4953,23 +4953,23 @@ mod tests {
     fn test_lwjgl_34_natives_recognized() {
         assert!(is_known_benign_mod_native(
             "spirv-cross.dll",
-            r"C:\Users\szy\AppData\Local\Temp\lwjgl_szy\3.4.1+2\x64\spirv-cross.dll"
+            r"C:\Users\User\AppData\Local\Temp\lwjgl_User\3.4.1+2\x64\spirv-cross.dll"
         )
         .is_some());
         assert!(is_known_benign_mod_native(
             "shaderc.dll",
-            r"C:\Users\szy\AppData\Local\Temp\lwjgl_szy\3.4.1+2\x64\shaderc.dll"
+            r"C:\Users\User\AppData\Local\Temp\lwjgl_User\3.4.1+2\x64\shaderc.dll"
         )
         .is_some());
         assert!(is_known_benign_mod_native(
             "freetype.dll",
-            r"C:\Users\szy\AppData\Local\Temp\lwjgl_szy\3.4.1+2\x64\freetype.dll"
+            r"C:\Users\User\AppData\Local\Temp\lwjgl_User\3.4.1+2\x64\freetype.dll"
         )
         .is_some());
         // Outside lwjgl folder should NOT be blindly whitelisted
         assert!(is_known_benign_mod_native(
             "shaderc.dll",
-            r"C:\Users\szy\Desktop\shaderc.dll"
+            r"C:\Users\User\Desktop\shaderc.dll"
         )
         .is_none());
     }
